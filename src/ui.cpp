@@ -69,6 +69,14 @@ static uint32_t g_last_touch_ms = 0; /* آخر لمسة (millis) */
 
 static lv_obj_t *scr_main;
 
+/* شاشة العد التنازلي للأذان (آخر 10 ثوانٍ قبل كل أذان) */
+static lv_obj_t *adhan_scr = nullptr;
+static lv_obj_t *lbl_ah_name;
+static lv_obj_t *lbl_ah_secs;
+static lv_obj_t *lbl_ah_hint;
+
+static void adhan_update(int next_idx, long remain);
+
 /* شاشة إدارة الشبكة */
 static lv_obj_t *wm_screen = nullptr;
 static lv_obj_t *wm_title;
@@ -94,6 +102,35 @@ static void fmt_minutes(char *buf, size_t len, uint16_t minutes)
     if (h12 == 0) h12 = 12;
     const char *ampm = (h < 12) ? "AM" : "PM";
     snprintf(buf, len, "%d:%02d %s", h12, m, ampm);
+}
+
+/* الثواني المتبقية حتى الصلاة القادمة (0..1439)؛ يُرجِع فهرس الصلاة أو P_FAJR للغد
+   skip_sunrise = حقيقي: نتجاهل الشروق (ليس أذاناً) */
+static long countdown_remain(const struct tm *t, int *next_out, bool skip_sunrise)
+{
+    uint16_t today[P_COUNT];
+    prayer_day_times(c_cities[g_city].table, t->tm_mon + 1, t->tm_mday, today);
+    int cur_min = tm_minute_of_day(t);
+    int cur_sec = tm_seconds_of_day(t);
+
+    int next = prayer_find_next(today, cur_min);
+    long remain;
+    if (next >= 0 && !(skip_sunrise && next == P_SUNRISE)) {
+        remain = (long)today[next] * 60 - cur_sec;
+    } else {
+        /* انتهى اليوم: الصلاة القادمة هي فجر الغد */
+        struct tm t2 = *t;
+        t2.tm_mday += 1;
+        mktime(&t2);
+        uint16_t tomorrow[P_COUNT];
+        prayer_day_times(c_cities[g_city].table, t2.tm_mon + 1, t2.tm_mday, tomorrow);
+        remain = (long)tomorrow[P_FAJR] * 60 - cur_sec + 86400;
+        next = P_FAJR;
+    }
+    if (remain < 0) remain = 0;
+
+    if (next_out) *next_out = next;
+    return remain;
 }
 
 static void refresh_all(void)
@@ -173,23 +210,8 @@ static void refresh_all(void)
 
     /* العدّاد التنازلي */
     if (synced) {
-        int cur_sec = tm_seconds_of_day(&t);
-        long remain;
         int target;
-        if (next >= 0) {
-            target = next;
-            remain = (long)today[next] * 60 - cur_sec;
-        } else {
-            target = P_FAJR;
-            /* وقت فجر الغد = فجر اليوم التالي */
-            struct tm t2 = t;
-            t2.tm_mday += 1;
-            mktime(&t2);
-            uint16_t tomorrow[P_COUNT];
-            prayer_day_times(c_cities[g_city].table, t2.tm_mon + 1, t2.tm_mday, tomorrow);
-            remain = (long)tomorrow[P_FAJR] * 60 - cur_sec + 86400;
-        }
-        if (remain < 0) remain = 0;
+        long remain = countdown_remain(&t, &target, false);
 
         char cnt_buf[64];
         snprintf(cnt_buf, sizeof(cnt_buf), "Time until %s", prayer_names[target]);
@@ -243,7 +265,23 @@ static void timer_cb(lv_timer_t *t)
             g_screen_on = true;
             if (g_bl) g_bl->on();
         }
-        refresh_all();
+
+        /* شاشة العد التنازلي: آخر 10 ثوانٍ قبل الأذان */
+        bool countdown_active = false;
+        if (synced && !wm_active && !ap) {
+        int next;
+        long remain = countdown_remain(&tnow, &next, true);
+            if (remain > 0 && remain <= ADHAN_COUNTDOWN_SECS) {
+                countdown_active = true;
+                adhan_update(next, remain);
+            } else if (adhan_scr != nullptr && lv_scr_act() == adhan_scr) {
+                lv_scr_load(scr_main);   /* مرّ الأذان: العودة للساعة */
+            }
+        }
+
+        if (!countdown_active) {
+            refresh_all();
+        }
     } else if (g_screen_on) {
         g_screen_on = false;
         if (g_bl) g_bl->off();
@@ -530,6 +568,110 @@ static void mosque_frame_draw_cb(lv_event_t *e)
     pa.x = c.x + 20; pa.y = a.y1 + 3;
     pb.x = a.x2 - 34; pb.y = a.y1 + 20;
     lv_draw_line(ctx, &ln, &pa, &pb);
+}
+
+/* هلال مرسوم بالكامل: قرص ذهبي تقطعه دائرة بلون الخلفية */
+static void adhan_crescent_draw_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target(e);
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    int cx = (a.x1 + a.x2) / 2;
+    int cy = (a.y1 + a.y2) / 2;
+
+    lv_draw_rect_dsc_t r;
+    lv_draw_rect_dsc_init(&r);
+    r.radius = LV_RADIUS_CIRCLE;
+    r.bg_opa = LV_OPA_COVER;
+
+    /* القرص الذهبي */
+    r.bg_color = C_GOLD;
+    lv_area_t disc;
+    disc.x1 = cx - 45; disc.y1 = cy - 45; disc.x2 = cx + 45; disc.y2 = cy + 45;
+    lv_draw_rect(ctx, &r, &disc);
+
+    /* قصّ بلون الخلفية لإظهار الهلال */
+    r.bg_color = C_BG;
+    disc.x1 += 22; disc.x2 += 22;
+    lv_draw_rect(ctx, &r, &disc);
+}
+
+/* إنشاء شاشة العد التنازلي للأذان */
+static void adhan_build_screen(void)
+{
+    adhan_scr = lv_obj_create(NULL);
+    lv_obj_set_size(adhan_scr, 480, 800);
+    lv_obj_set_style_bg_color(adhan_scr, C_BG, 0);
+    lv_obj_set_style_pad_all(adhan_scr, 0, 0);
+    lv_obj_clear_flag(adhan_scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* هلال مرسوم بالكامل (دائرة ذهبية تُقصّ بدائرة بلون الخلفية) */
+    lv_obj_t *icon = lv_obj_create(adhan_scr);
+    lv_obj_set_size(icon, 140, 140);
+    lv_obj_align(icon, LV_ALIGN_CENTER, 0, -150);
+    lv_obj_set_style_radius(icon, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(icon, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(icon, C_GOLD, 0);
+    lv_obj_set_style_border_width(icon, 3, 0);
+    lv_obj_clear_flag(icon, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(icon, adhan_crescent_draw_cb, LV_EVENT_DRAW_MAIN, nullptr);
+
+    /* اسم الصلاة */
+    lbl_ah_name = lv_label_create(adhan_scr);
+    lv_label_set_text(lbl_ah_name, "");
+    lv_obj_set_style_text_font(lbl_ah_name, &font_arabic_44, 0);
+    lv_obj_set_style_text_color(lbl_ah_name, C_TEXT, 0);
+    lv_obj_set_style_text_align(lbl_ah_name, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(lbl_ah_name, 480);
+    lv_obj_align(lbl_ah_name, LV_ALIGN_CENTER, 0, -30);
+
+    /* الثواني المتبقية */
+    lbl_ah_secs = lv_label_create(adhan_scr);
+    lv_label_set_text(lbl_ah_secs, "");
+    lv_obj_set_style_text_font(lbl_ah_secs, &font_arabic_44, 0);
+    lv_obj_set_style_text_color(lbl_ah_secs, C_GOLD, 0);
+    lv_obj_set_style_text_align(lbl_ah_secs, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(lbl_ah_secs, 480);
+    lv_obj_align(lbl_ah_secs, LV_ALIGN_CENTER, 0, 90);
+
+    /* تلميح */
+    lbl_ah_hint = lv_label_create(adhan_scr);
+    lv_label_set_text(lbl_ah_hint, "");
+    lv_obj_set_style_text_font(lbl_ah_hint, &font_arabic_22, 0);
+    lv_obj_set_style_text_color(lbl_ah_hint, C_DIM, 0);
+    lv_obj_set_style_text_align(lbl_ah_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(lbl_ah_hint, 480);
+    lv_obj_align(lbl_ah_hint, LV_ALIGN_CENTER, 0, 220);
+
+    /* الإطار الإسلامي */
+    lv_obj_t *frame = lv_obj_create(adhan_scr);
+    lv_obj_set_size(frame, 480, 800);
+    lv_obj_set_pos(frame, 0, 0);
+    lv_obj_set_style_bg_opa(frame, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(frame, 0, 0);
+    lv_obj_set_style_radius(frame, 0, 0);
+    lv_obj_clear_flag(frame, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(frame, mosque_frame_draw_cb, LV_EVENT_DRAW_MAIN, nullptr);
+
+    /* اللمس يوقظ الشاشة فقط */
+    lv_obj_add_event_cb(adhan_scr, screen_press_cb, LV_EVENT_PRESSED, nullptr);
+}
+
+/* تحديث محتوى شاشة العد التنازلي */
+static void adhan_update(int next_idx, long remain)
+{
+    if (adhan_scr == nullptr) {
+        adhan_build_screen();
+    }
+    if (lv_scr_act() != adhan_scr) {
+        lv_scr_load(adhan_scr);
+    }
+    lv_label_set_text(lbl_ah_name, prayer_names[next_idx]);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%ld", remain);
+    lv_label_set_text(lbl_ah_secs, buf);
+    lv_label_set_text(lbl_ah_hint, "Adhan in");
 }
 
 void ui_create(void)
