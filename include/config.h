@@ -23,7 +23,7 @@
 #define NTP_WAIT_TIMEOUT_MS    (5000UL)
 
 /* عدد الثواني قبل الأذان التي يبدأ فيها العدّاد التنازلي */
-#define ADHAN_COUNTDOWN_SECS  (10)
+#define ADHAN_COUNTDOWN_SECS  (60)
 
 /* مؤشرات الصلوات في جدول البيانات */
 enum {
