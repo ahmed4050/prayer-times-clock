@@ -1,6 +1,7 @@
 # PlatformIO
 .pio/
 .vscode/
+.tools/
 
 # بيانات اعتماد
 include/secrets.h

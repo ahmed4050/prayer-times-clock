@@ -537,6 +537,9 @@ void rounder_callback(lv_disp_drv_t *drv, lv_area_t *area)
     LCD *lcd = (LCD *)drv->user_data;
     uint8_t x_align = lcd->getBasicAttributes().basic_bus_spec.x_coord_align;
     uint8_t y_align = lcd->getBasicAttributes().basic_bus_spec.y_coord_align;
+#ifdef PRAYER_PORTRAIT
+    x_align = 4; // ST77922 requires four-pixel-aligned horizontal transfers.
+#endif
 
     if (x_align > 1) {
         // round the start of coordinate down to the nearest aligned value
@@ -606,6 +609,10 @@ static lv_disp_t *display_init(LCD *lcd)
 
     ESP_UTILS_LOGD("Register display driver to LVGL");
     lv_disp_drv_init(&disp_drv);
+#ifdef PRAYER_PORTRAIT
+    // Threshold glyph opacity masks instead of blending their gray edge pixels.
+    disp_drv.antialiasing = 0;
+#endif
     disp_drv.flush_cb = flush_callback;
 #if (LVGL_PORT_ROTATION_DEGREE == 90) || (LVGL_PORT_ROTATION_DEGREE == 270)
     disp_drv.hor_res = lcd_height;
@@ -631,6 +638,9 @@ static lv_disp_t *display_init(LCD *lcd)
 #endif /* LVGL_PORT_AVOID_TEAR */
     disp_drv.draw_buf = &disp_buf;
     disp_drv.user_data = (void *)lcd;
+#ifdef PRAYER_PORTRAIT
+    disp_drv.rounder_cb = rounder_callback;
+#endif
     // Only available when the coordinate alignment is enabled
     if ((lcd->getBasicAttributes().basic_bus_spec.x_coord_align > 1) ||
             (lcd->getBasicAttributes().basic_bus_spec.y_coord_align > 1)) {
@@ -780,9 +790,14 @@ bool lvgl_port_init(LCD *lcd, Touch *tp)
 
     ESP_UTILS_LOGI("Initializing LVGL display driver");
     disp = display_init(lcd);
+#ifdef WELCOME_ANIMATION
+    Serial.println("WELCOME: display registered");
+#endif
     ESP_UTILS_CHECK_NULL_RETURN(disp, false, "Initialize LVGL display driver failed");
     // Record the initial rotation of the display
+#if !defined(WELCOME_ANIMATION) && !defined(PRAYER_PORTRAIT)
     lv_disp_set_rotation(disp, LV_DISP_ROT_NONE);
+#endif
 
     // For non-RGB LCD, need to notify LVGL that the buffer is ready when the refresh is finished
     if (bus_type != ESP_PANEL_BUS_TYPE_RGB) {
@@ -824,6 +839,9 @@ bool lvgl_port_init(LCD *lcd, Touch *tp)
     lcd->attachRefreshFinishCallback(onLcdVsyncCallback, (void *)lvgl_task_handle);
 #endif
 
+#ifdef WELCOME_ANIMATION
+    Serial.println("WELCOME: LVGL task started");
+#endif
     return true;
 }
 

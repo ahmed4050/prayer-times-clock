@@ -47,6 +47,9 @@ bool tm_is_synced(void)
 
 bool tm_load_from_rtc(void)
 {
+#ifdef PRAYER_PORTRAIT
+    return false; // This QD35 board has no confirmed external RTC.
+#else
     time_t t;
     if (!pcf_get_epoch(&t)) {
         return false;
@@ -55,14 +58,19 @@ bool tm_load_from_rtc(void)
     settimeofday(&tv, nullptr);
     time_synced = true;
     return true;
+#endif
 }
 
 bool tm_save_to_rtc(void)
 {
+#ifdef PRAYER_PORTRAIT
+    return false;
+#else
     if (!tm_is_synced()) {
         return false;
     }
     return pcf_set_epoch(time(nullptr));
+#endif
 }
 
 void tm_get_local(struct tm *out)

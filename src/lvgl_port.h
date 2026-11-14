@@ -12,6 +12,14 @@
 #include "esp_display_panel.hpp"
 #include "lvgl.h"
 
+#if defined(WELCOME_ANIMATION) || defined(PRAYER_PORTRAIT)
+// Keep QSPI transfers small and DMA-capable on the welcome display.
+#undef LVGL_PORT_BUFFER_SIZE_HEIGHT
+#define LVGL_PORT_BUFFER_SIZE_HEIGHT 20
+#undef LVGL_PORT_BUFFER_MALLOC_CAPS
+#define LVGL_PORT_BUFFER_MALLOC_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)
+#endif
+
 // *INDENT-OFF*
 
 /**
@@ -36,9 +44,13 @@
  *      - Lager buffer size can improve FPS, but it will occupy more memory. Maximum buffer size is `width * height`.
  *      - The number of buffers should be 1 or 2.
  */
+#ifndef LVGL_PORT_BUFFER_MALLOC_CAPS
 #define LVGL_PORT_BUFFER_MALLOC_CAPS            (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)       // Allocate LVGL buffer in SRAM
+#endif
 // #define LVGL_PORT_BUFFER_MALLOC_CAPS            (MALLOC_CAP_SPIRAM)      // Allocate LVGL buffer in PSRAM
+#ifndef LVGL_PORT_BUFFER_SIZE_HEIGHT
 #define LVGL_PORT_BUFFER_SIZE_HEIGHT            (20)
+#endif
 #define LVGL_PORT_BUFFER_NUM                    (2)
 
 /**
@@ -74,7 +86,9 @@
 #define LVGL_PORT_AVOID_TEARING_MODE            (CONFIG_LVGL_PORT_AVOID_TEARING_MODE)
                                                         // Valid if using ESP-IDF
 #else
+#ifndef LVGL_PORT_AVOID_TEARING_MODE
 #define LVGL_PORT_AVOID_TEARING_MODE            (2)     // Valid if using Arduino
+#endif
 #endif
 
 #if LVGL_PORT_AVOID_TEARING_MODE != 0
@@ -102,7 +116,9 @@
  * Users should use `lcd_bus->configRgbFrameBufferNumber(LVGL_PORT_DISP_BUFFER_NUM);` to set the buffer number before. If screen drifting occurs, please refer to the Troubleshooting section in the README.
  * initializing the LCD bus
  */
+#ifndef LVGL_PORT_AVOID_TEAR
 #define LVGL_PORT_AVOID_TEAR                    (1)
+#endif
 // Set the buffer number and refresh mode according to the different modes
 #if LVGL_PORT_AVOID_TEARING_MODE == 1
     #define LVGL_PORT_DISP_BUFFER_NUM           (2)

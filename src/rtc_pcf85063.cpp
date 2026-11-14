@@ -1,5 +1,6 @@
 ﻿#include "rtc_pcf85063.h"
 #include "config.h"
+#ifndef PRAYER_PORTRAIT
 
 #include <Arduino.h>
 #include <driver/i2c.h>
@@ -191,3 +192,4 @@ bool pcf_get_epoch(time_t *t)
     b[0] &= (uint8_t)~SEC_OS_FLAG;
     return rtc_fields_to_epoch(b, t);
 }
+#endif
