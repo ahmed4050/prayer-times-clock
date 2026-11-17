@@ -23,3 +23,10 @@ static_assert(prayer_window_active(0, midnight), "yesterday's late isha crosses 
 static_assert(!prayer_window_active(10*60, midnight), "yesterday's window ends today");
 static_assert(!prayer_window_active(1430*60-1, midnight), "off before tomorrow's early fajr window");
 static_assert(prayer_window_active(1430*60, midnight), "tomorrow's fajr wakes today");
+static_assert(prayer_window_active(295*60, regular, 5, 10), "custom before boundary");
+static_assert(!prayer_window_active(295*60-1, regular, 5, 10), "before custom window");
+static_assert(prayer_window_active(310*60-1, regular, 5, 10), "custom after window");
+static_assert(!prayer_window_active(310*60, regular, 5, 10), "custom after boundary");
+static_assert(!prayer_window_active(300*60, regular, 0, 0), "zero disables scheduled window");
+static_assert(prayer_window_active(0, midnight, 5, 30), "custom yesterday crossing");
+static_assert(prayer_window_active(1435*60, midnight, 15, 0), "custom tomorrow crossing");

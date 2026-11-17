@@ -19,6 +19,13 @@ static const char *names[] = {"الفجر", "الشروق", "الظهر", "ال�
 static const char *cities = "مسقط\nنزوى\nصلالة\nصحار\nصور\nعبري\nبهلاء\nالرستاق";
 static const char *days[] = {"الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"};
 static uint8_t city;
+static uint8_t rotation;
+static uint16_t before_minutes = 20, after_minutes = 20;
+static lv_obj_t *wake_screen, *before_caption, *after_caption;
+static lv_obj_t *city_dropdown, *home_buttons[3];
+static uint32_t settings_opened_ms;
+
+static void layout_home();
 static bool muted, touch_ready;
 static Preferences prefs;
 static lv_obj_t *home, *network, *date_label, *countdown_label;
@@ -121,13 +128,14 @@ static void select_city(lv_event_t *event) {
     log_i("CITY_SELECTED=%u", city);
     previous_time = 0;
 }
-static void show_network(lv_event_t *) { lv_scr_load(network); }
+static void show_network(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(network); }
 static void show_developer(lv_event_t *) {
+    settings_opened_ms = millis();
     lv_scr_load(developer_screen);
     log_i("DEVELOPER_PAGE_OPENED");
 }
 static void show_home(lv_event_t *) { lv_scr_load(home); }
-static void show_microphone(lv_event_t *) { lv_scr_load(microphone_screen); }
+static void show_microphone(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(microphone_screen); }
 static void reconfigure(lv_event_t *) { wm_disconnect(); }
 static void set_volume(lv_event_t *event) {
     auto value = lv_slider_get_value(lv_event_get_target(event));
@@ -157,12 +165,60 @@ static void style_slider(lv_obj_t *slider) {
     lv_obj_set_style_bg_color(slider, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
 }
 
+static void show_wake(lv_event_t *) {
+    settings_opened_ms = millis();
+    lv_scr_load(wake_screen);
+}
+static void set_rotation(lv_event_t *event) {
+    rotation = lv_dropdown_get_selected(lv_event_get_target(event));
+    prefs.putUChar("rotation", rotation);
+    lv_disp_set_rotation(nullptr, static_cast<lv_disp_rot_t>(rotation));
+    layout_home();
+}
+static void set_window(lv_event_t *event) {
+    bool before = lv_event_get_user_data(event) != nullptr;
+    uint16_t value = lv_slider_get_value(lv_event_get_target(event));
+    if (before) before_minutes = value;
+    else after_minutes = value;
+    lv_label_set_text_fmt(before ? before_caption : after_caption,
+        before ? "قبل الأذان: %u دقيقة" : "بعد الأذان: %u دقيقة", unsigned(value));
+    if (lv_event_get_code(event) == LV_EVENT_RELEASED)
+        prefs.putUShort(before ? "wake_before" : "wake_after", value);
+}
+static void layout_home() {
+    bool landscape = rotation == 1 || rotation == 3;
+    int width = landscape ? 480 : 320;
+    int offset = (width - 320) / 2;
+    lv_obj_set_pos(city_dropdown, 95 + offset, 8);
+    int x = 32 + offset;
+    for (int i = 0; i < 8; ++i) {
+        lv_obj_set_pos(clock_slots[i], x, landscape ? 45 : 48);
+        x += (i == 2 || i == 5) ? 20 : 36;
+    }
+    lv_obj_set_pos(date_label, 8, landscape ? 101 : 108);
+    lv_obj_set_width(date_label, width - 16);
+    lv_obj_set_pos(countdown_label, 8, landscape ? 133 : 143);
+    lv_obj_set_width(countdown_label, width - 16);
+    for (int i = 0; i < 6; ++i) {
+        lv_obj_set_pos(rows[i], landscape ? 8 + (i / 3) * 236 : 12,
+                       landscape ? 169 + (i % 3) * 36 : 190 + i * 37);
+        lv_obj_set_width(rows[i], landscape ? 228 : 296);
+        lv_obj_set_pos(row_names[i], landscape ? 119 : 165, 1);
+        lv_obj_set_width(row_names[i], landscape ? 102 : 115);
+        lv_obj_set_width(times_label[i], landscape ? 110 : 145);
+        lv_obj_set_style_text_font(times_label[i], landscape ? &lv_font_montserrat_20 : &lv_font_montserrat_24, 0);
+    }
+    for (int i = 0; i < 3; ++i)
+        lv_obj_set_pos(home_buttons[i], 12 + offset + i * 102, landscape ? 280 : 429);
+}
+
 static void create_ui() {
     home = lv_scr_act();
     lv_obj_set_style_bg_color(home, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(home, LV_OPA_COVER, 0);
     lv_obj_clear_flag(home, LV_OBJ_FLAG_SCROLLABLE);
     auto dropdown = lv_dropdown_create(home);
+    city_dropdown = dropdown;
     lv_dropdown_set_options(dropdown, cities);
     lv_dropdown_set_symbol(dropdown, nullptr);
     lv_dropdown_set_selected(dropdown, city);
@@ -212,10 +268,10 @@ static void create_ui() {
         times_label[i] = label(rows[i], "--:--", 8, 1, 145, &lv_font_montserrat_24, 0xFFFFFF);
         lv_obj_set_style_base_dir(times_label[i], LV_BASE_DIR_LTR, 0);
     }
-    auto mute_button = button(home, muted ? "صامت" : "الصوت", 12, 429, 92, toggle_mute);
+    auto mute_button = home_buttons[0] = button(home, muted ? "صامت" : "الصوت", 12, 429, 92, toggle_mute);
     mute_label = lv_obj_get_child(mute_button, 0);
-    button(home, "تجربة", 114, 429, 92, preview_audio);
-    button(home, "الإعدادات", 216, 429, 92, show_network);
+    home_buttons[1] = button(home, "تجربة", 114, 429, 92, preview_audio);
+    home_buttons[2] = button(home, "الإعدادات", 216, 429, 92, show_network);
 
     network = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(network, lv_color_hex(0x000000), 0);
@@ -245,12 +301,41 @@ static void create_ui() {
     button(network, "الميكروفون", 30, 310, 260, show_microphone);
     button(network, "تغيير الشبكة", 15, 365, 140, reconfigure);
     button(network, "المبرمج", 165, 365, 140, show_developer);
-    button(network, "العودة للساعة", 30, 438, 260, show_home);
+    button(network, "الشاشة والأذان", 30, 415, 260, show_wake);
+    button(network, "العودة للساعة", 30, 470, 260, show_home);
+    lv_obj_add_flag(network, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(network, LV_DIR_VER);
+
+    wake_screen = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(wake_screen, lv_color_hex(0x000000), 0);
+    lv_obj_set_scroll_dir(wake_screen, LV_DIR_VER);
+    label(wake_screen, "اتجاه الشاشة", 10, 8, 300, &font_arabic_28, 0xFFFFFF);
+    auto direction = lv_dropdown_create(wake_screen);
+    lv_obj_set_pos(direction, 60, 52);
+    lv_obj_set_size(direction, 200, 40);
+    lv_dropdown_set_options(direction, "0 / Portrait\n90 / Landscape\n180 / Portrait\n270 / Landscape");
+    lv_dropdown_set_selected(direction, rotation);
+    lv_obj_add_event_cb(direction, set_rotation, LV_EVENT_VALUE_CHANGED, nullptr);
+    before_caption = label(wake_screen, "", 10, 115, 300, &font_arabic_22_bold, 0xFFFFFF);
+    after_caption = label(wake_screen, "", 10, 225, 300, &font_arabic_22_bold, 0xFFFFFF);
+    lv_label_set_text_fmt(before_caption, "قبل الأذان: %u دقيقة", unsigned(before_minutes));
+    lv_label_set_text_fmt(after_caption, "بعد الأذان: %u دقيقة", unsigned(after_minutes));
+    for (int i = 0; i < 2; ++i) {
+        auto window_slider = lv_slider_create(wake_screen);
+        style_slider(window_slider);
+        lv_obj_set_pos(window_slider, 35, 172 + i * 110);
+        lv_slider_set_range(window_slider, 0, 120);
+        lv_slider_set_value(window_slider, i == 0 ? before_minutes : after_minutes, LV_ANIM_OFF);
+        void *kind = i == 0 ? &before_minutes : nullptr;
+        lv_obj_add_event_cb(window_slider, set_window, LV_EVENT_VALUE_CHANGED, kind);
+        lv_obj_add_event_cb(window_slider, set_window, LV_EVENT_RELEASED, kind);
+    }
+    button(wake_screen, "العودة للإعدادات", 30, 350, 260, show_network);
 
     developer_screen = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(developer_screen, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(developer_screen, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(developer_screen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(developer_screen, LV_DIR_VER);
     label(developer_screen, "معلومات المبرمج", 10, 24, 300, &font_arabic_28, 0x000000);
     label(developer_screen, "الاسم", 15, 86, 290, &font_arabic_22_bold, 0x000000);
     auto developer_name = label(developer_screen, "Ahmed Alqassabi", 15, 122, 290, &lv_font_montserrat_22, 0x000000);
@@ -265,7 +350,7 @@ static void create_ui() {
 
     microphone_screen = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(microphone_screen, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_clear_flag(microphone_screen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(microphone_screen, LV_DIR_VER);
     label(microphone_screen, "إعدادات الميكروفون", 10, 20, 300, &font_arabic_28, 0x000000);
     label(microphone_screen, "زيادة الحساسية تلتقط الأصوات الهادئة", 15, 83, 290, &font_arabic_22_bold, 0x000000);
     sensitivity_caption = label(microphone_screen, "", 15, 155, 290, &font_arabic_22_bold, 0x000000);
@@ -308,7 +393,7 @@ static void manage_display() {
             mktime(&date);
             prayer_day_times(c_cities[city].table, date.tm_mon+1, date.tm_mday, times[day]);
         }
-        prayer_window = prayer_window_active(tm_seconds_of_day(&local), times);
+        prayer_window = prayer_window_active(tm_seconds_of_day(&local), times, before_minutes, after_minutes);
     }
     uint32_t sound = prayer_microphone_last_sound();
     bool sound_active = sound && now - sound < 60000;
@@ -407,6 +492,9 @@ void setup() {
     last_event = prefs.getUInt("last_adhan", 0);
     brightness = constrain(prefs.getUChar("brightness", 100), 10, 100);
     sound_sensitivity = constrain(prefs.getUChar("sound_sens", 60), 0, 100);
+    rotation = prefs.getUChar("rotation", 0) % 4;
+    before_minutes = constrain(prefs.getUShort("wake_before", 20), 0, 120);
+    after_minutes = constrain(prefs.getUShort("wake_after", 20), 0, 120);
     board = new esp_panel::board::Board();
     board->init();
     if (!board->begin()) { log_e("Display initialization failed"); return; }
@@ -435,7 +523,9 @@ void setup() {
     input.type = LV_INDEV_TYPE_POINTER;
     input.read_cb = touch_read;
     lv_indev_drv_register(&input);
+    lv_disp_set_rotation(nullptr, static_cast<lv_disp_rot_t>(rotation));
     create_ui();
+    layout_home();
     lvgl_port_unlock();
     pinMode(0, INPUT_PULLUP);
     tm_init();
@@ -458,6 +548,12 @@ void loop() {
     if (millis() - last_meter >= 150) {
         last_meter = millis();
         lvgl_port_lock(-1);
+        if (lv_scr_act() != home &&
+            millis() - settings_opened_ms >= 10000 &&
+            millis() - last_touch_ms.load() >= 10000) {
+            lv_scr_load(home);
+            log_i("SETTINGS_TIMEOUT home");
+        }
         if (lv_scr_act() == microphone_screen) {
             int level = prayer_microphone_level();
             lv_bar_set_value(sound_level_bar, level * 100 / (level + 200), LV_ANIM_OFF);

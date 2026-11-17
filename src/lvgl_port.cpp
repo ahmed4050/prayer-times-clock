@@ -14,6 +14,14 @@
 
 using namespace esp_panel::drivers;
 
+#ifdef PRAYER_PORTRAIT
+// Software rotation can split a transfer at an unaligned native X coordinate.
+// Keep neighboring pixels so every ST77922 transfer stays four-pixel aligned.
+static lv_color_t *portrait_shadow, *portrait_transfer;
+#endif
+
+
+
 #define LVGL_PORT_ENABLE_ROTATION_OPTIMIZED     (1)
 #define LVGL_PORT_BUFFER_NUM_MAX                (2)
 
@@ -481,7 +489,27 @@ void flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color
     const int offsety1 = area->y1;
     const int offsety2 = area->y2;
 
+#ifdef PRAYER_PORTRAIT
+    const int native_width = lcd->getFrameWidth();
+    const int width = offsetx2 - offsetx1 + 1;
+    const int height = offsety2 - offsety1 + 1;
+    const int aligned_x = offsetx1 & ~3;
+    const int aligned_end = (offsetx2 + 4) & ~3;
+    const int transfer_width = aligned_end - aligned_x;
+    for (int row = 0; row < height; ++row) {
+        memcpy(portrait_shadow + (offsety1 + row) * native_width + offsetx1,
+               color_map + row * width, width * sizeof(lv_color_t));
+        memcpy(portrait_transfer + row * transfer_width,
+               portrait_shadow + (offsety1 + row) * native_width + aligned_x,
+               transfer_width * sizeof(lv_color_t));
+    }
+    if (!lcd->drawBitmap(aligned_x, offsety1, transfer_width, height,
+                         reinterpret_cast<const uint8_t *>(portrait_transfer))) {
+        lv_disp_flush_ready(drv);
+    }
+#else
     lcd->drawBitmap(offsetx1, offsety1, offsetx2 - offsetx1 + 1, offsety2 - offsety1 + 1, (const uint8_t *)color_map);
+#endif
     // For RGB LCD, directly notify LVGL that the buffer is ready
     if (lcd->getBus()->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
         lv_disp_flush_ready(drv);
@@ -561,6 +589,13 @@ static lv_disp_t *display_init(LCD *lcd)
     ESP_UTILS_CHECK_FALSE_RETURN(lcd != nullptr, nullptr, "Invalid LCD device");
     ESP_UTILS_CHECK_FALSE_RETURN(lcd->getRefreshPanelHandle() != nullptr, nullptr, "LCD device is not initialized");
 
+#ifdef PRAYER_PORTRAIT
+    const size_t native_bytes = lcd->getFrameWidth() * lcd->getFrameHeight() * sizeof(lv_color_t);
+    portrait_shadow = static_cast<lv_color_t *>(heap_caps_calloc(1, native_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    portrait_transfer = static_cast<lv_color_t *>(heap_caps_malloc(native_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    ESP_UTILS_CHECK_NULL_RETURN(portrait_shadow, nullptr, "Display shadow allocation failed");
+    ESP_UTILS_CHECK_NULL_RETURN(portrait_transfer, nullptr, "Display transfer allocation failed");
+#endif
     static lv_disp_draw_buf_t disp_buf;
     static lv_disp_drv_t disp_drv;
 
