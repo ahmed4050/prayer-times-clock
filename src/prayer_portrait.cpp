@@ -5,39 +5,69 @@
 #include <Preferences.h>
 #include <esp_display_panel.hpp>
 #include <lvgl.h>
+#include <src/misc/lv_txt_ap.h>
 #include <atomic>
 #include "lvgl_port.h"
 #include "prayer.h"
 #include "time_manager.h"
 #include "wifi_manager.h"
 #include "qd35_audio/prayer_audio.h"
+#include "qd35_audio/adhan_card.h"
 #include "screen_wake_policy.h"
+#include "power_policy.h"
+#include "network_sync.h"
 
 LV_FONT_DECLARE(font_arabic_22_bold);
 LV_FONT_DECLARE(font_arabic_28);
 static const char *names[] = {"الفجر", "الشروق", "الظهر", "العصر", "المغرب", "العشاء"};
-static const char *cities = "مسقط\nنزوى\nصلالة\nصحار\nصور\nعبري\nبهلاء\nالرستاق";
+static constexpr int city_dropdown_width = 230;
 static const char *days[] = {"الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"};
 static uint8_t city;
 static uint8_t rotation;
 static uint16_t before_minutes = 20, after_minutes = 20;
 static lv_obj_t *wake_screen, *before_caption, *after_caption;
 static lv_obj_t *city_dropdown, *home_buttons[3];
+static bool city_text_valid;
 static uint32_t settings_opened_ms;
 
 static void layout_home();
+static bool verify_city_text(lv_obj_t *dropdown) {
+    const uint16_t selected = lv_dropdown_get_selected(dropdown);
+    bool valid = lv_dropdown_get_option_cnt(dropdown) == PRAYER_CITY_COUNT;
+    for (uint16_t i = 0; i < PRAYER_CITY_COUNT; ++i) {
+        char expected[256], actual[256];
+        _lv_txt_ap_proc(c_cities[i].nameAr, expected);
+        lv_dropdown_set_selected(dropdown, i);
+        lv_dropdown_get_selected_str(dropdown, actual, sizeof(actual));
+        valid = valid && strcmp(actual, expected) == 0;
+        uint32_t offset = 0;
+        while (actual[offset]) {
+            const uint32_t codepoint = _lv_txt_encoded_next(actual, &offset);
+            lv_font_glyph_dsc_t glyph;
+            if (!lv_font_get_glyph_dsc(&font_arabic_22_bold, &glyph, codepoint, 0)) valid = false;
+        }
+    }
+    lv_dropdown_set_selected(dropdown, selected);
+    log_i("CITY_TEXT_CHECK cities=%u shaped_and_font=%d", unsigned(PRAYER_CITY_COUNT), valid);
+    return valid;
+}
 static bool muted, touch_ready;
 static Preferences prefs;
-static lv_obj_t *home, *network, *date_label, *countdown_label;
+static lv_obj_t *home, *network, *date_label, *countdown_banner, *countdown_label, *countdown_time;
 static lv_obj_t *clock_slots[8];
 static char displayed_clock[] = "--:--:--";
 static lv_obj_t *rows[6], *times_label[6], *row_names[6], *network_info, *mute_label;
 static lv_obj_t *brightness_caption;
 static lv_obj_t *developer_screen;
+static lv_obj_t *card_screen, *card_info;
+static String card_files;
+static String selected_adhan[2];
+static lv_obj_t *adhan_dropdowns[2];
 static lv_obj_t *microphone_screen, *sensitivity_caption, *sound_level_bar;
 static uint8_t sound_sensitivity = 60;
 static std::atomic<uint32_t> last_touch_ms{0};
 static bool screen_on = true;
+static bool ui_ready;
 static uint32_t startup_ms;
 static uint8_t brightness = 100;
 static uint32_t last_event;
@@ -89,15 +119,14 @@ static bool touch_read_register(uint16_t reg, uint8_t *buffer, size_t length) {
 
 static void touch_read(lv_indev_drv_t *, lv_indev_data_t *data) {
     ++touch_polls;
+    static bool was_pressed;
+    static int activity_x, activity_y;
     data->state = LV_INDEV_STATE_RELEASED;
     uint8_t report[39];
-    if (!touch_ready || !touch_read_register(0x10, report, sizeof(report))) return;
-    static uint32_t last_report;
-    if ((report[0] & 8) && millis() - last_report > 500) {
-        last_report = millis();
-        log_i("TOUCH_RAW info=%02x first=%02x,%02x,%02x,%02x irq=%d", report[0], report[4], report[5], report[6], report[7], digitalRead(47));
+    if (!touch_ready || !touch_read_register(0x10, report, sizeof(report)) || !(report[0] & 8)) {
+        was_pressed = false;
+        return;
     }
-    if (!(report[0] & 8)) return;
     for (int i = 0; i < 5; ++i) {
         const auto point = &report[4 + i * 7];
         if (!(point[0] & 0x80)) continue;
@@ -106,15 +135,24 @@ static void touch_read(lv_indev_drv_t *, lv_indev_data_t *data) {
         if (x >= 320 || y >= 480) continue;
         data->point.x = x;
         data->point.y = y;
-        last_touch_ms = millis();
+        // A stationary contact with a few pixels of noise must not keep the panel lit.
+        if (!was_pressed || abs(x - activity_x) >= 12 || abs(y - activity_y) >= 12) {
+            last_touch_ms = millis();
+            activity_x = x;
+            activity_y = y;
+        }
+        was_pressed = true;
         data->state = LV_INDEV_STATE_PRESSED;
         return;
     }
+    was_pressed = false;
 }
 
 static void preview_audio(lv_event_t *) {
+    lvgl_port_lock(-1);
     if (prayer_audio_playing()) prayer_audio_stop();
-    else prayer_audio_play(true);
+    else prayer_audio_play_file(selected_adhan[1].c_str(), true);
+    lvgl_port_unlock();
 }
 static void toggle_mute(lv_event_t *) {
     muted = !muted;
@@ -136,7 +174,52 @@ static void show_developer(lv_event_t *) {
 }
 static void show_home(lv_event_t *) { lv_scr_load(home); }
 static void show_microphone(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(microphone_screen); }
-static void reconfigure(lv_event_t *) { wm_disconnect(); }
+static void reconfigure(lv_event_t *) { network_setup_request(); }
+static void sync_now(lv_event_t *) { network_sync_request(); }
+static void refresh_adhan_choices() {
+    String options = "الأذان المدمج";
+    const auto &files = adhan_card_files();
+    for (const auto &path : files) options += "\n" + path.substring(path.lastIndexOf('/') + 1);
+    for (int kind = 0; kind < 2; ++kind) {
+        lv_dropdown_set_options(adhan_dropdowns[kind], options.c_str());
+        uint16_t selected = 0;
+        for (size_t i = 0; i < files.size(); ++i) if (files[i] == selected_adhan[kind]) selected = i + 1;
+        if (selected == 0 && selected_adhan[kind].length()) {
+            String missing = options + "\n" + selected_adhan[kind].substring(7) + " (غير موجود)";
+            lv_dropdown_set_options(adhan_dropdowns[kind], missing.c_str());
+            selected = files.size() + 1;
+        }
+        lv_dropdown_set_selected(adhan_dropdowns[kind], selected);
+    }
+}
+static void choose_adhan(lv_event_t *event) {
+    int kind = lv_event_get_target(event) == adhan_dropdowns[0] ? 0 : 1;
+    uint16_t choice = lv_dropdown_get_selected(lv_event_get_target(event));
+    const auto &files = adhan_card_files();
+    if (choice > files.size()) return;
+    selected_adhan[kind] = choice ? files[choice - 1] : "";
+    prefs.putString(kind == 0 ? "fajr_file" : "adhan_file", selected_adhan[kind]);
+    lv_label_set_text(card_info, "تم حفظ اختيار الأذان");
+    log_i("ADHAN_SELECTED kind=%d file=%s", kind, selected_adhan[kind].c_str());
+}
+static void preview_choice(lv_event_t *event) {
+    if (prayer_audio_playing()) { prayer_audio_stop(); return; }
+    int kind = lv_event_get_user_data(event) ? 1 : 0;
+    prayer_audio_play_file(selected_adhan[kind].c_str(), true);
+}
+static void scan_card(lv_event_t *) {
+    if (prayer_audio_playing()) {
+        lv_label_set_text(card_info, "أوقف الصوت قبل تحديث القائمة");
+        return;
+    }
+    card_files = adhan_card_scan();
+    refresh_adhan_choices();
+    lv_label_set_text(card_info, card_files.c_str());
+}
+static void show_card(lv_event_t *) {
+    settings_opened_ms = millis();
+    lv_scr_load(card_screen);
+}
 static void set_volume(lv_event_t *event) {
     auto value = lv_slider_get_value(lv_event_get_target(event));
     prayer_audio_volume(value);
@@ -189,7 +272,7 @@ static void layout_home() {
     bool landscape = rotation == 1 || rotation == 3;
     int width = landscape ? 480 : 320;
     int offset = (width - 320) / 2;
-    lv_obj_set_pos(city_dropdown, 95 + offset, 8);
+    lv_obj_set_pos(city_dropdown, (width - city_dropdown_width) / 2, 8);
     int x = 32 + offset;
     for (int i = 0; i < 8; ++i) {
         lv_obj_set_pos(clock_slots[i], x, landscape ? 45 : 48);
@@ -197,8 +280,8 @@ static void layout_home() {
     }
     lv_obj_set_pos(date_label, 8, landscape ? 101 : 108);
     lv_obj_set_width(date_label, width - 16);
-    lv_obj_set_pos(countdown_label, 8, landscape ? 133 : 143);
-    lv_obj_set_width(countdown_label, width - 16);
+    lv_obj_set_pos(countdown_banner, 8, landscape ? 133 : 143);
+    lv_obj_set_width(countdown_banner, width - 16);
     for (int i = 0; i < 6; ++i) {
         lv_obj_set_pos(rows[i], landscape ? 8 + (i / 3) * 236 : 12,
                        landscape ? 169 + (i % 3) * 36 : 190 + i * 37);
@@ -219,11 +302,12 @@ static void create_ui() {
     lv_obj_clear_flag(home, LV_OBJ_FLAG_SCROLLABLE);
     auto dropdown = lv_dropdown_create(home);
     city_dropdown = dropdown;
-    lv_dropdown_set_options(dropdown, cities);
+    // The copying API also applies Arabic contextual letter shaping.
+    // The static API draws the original, disconnected letter forms.
+    lv_dropdown_set_options(dropdown, prayer_city_options);
     lv_dropdown_set_symbol(dropdown, nullptr);
     lv_dropdown_set_selected(dropdown, city);
-    lv_obj_set_pos(dropdown, 95, 8);
-    lv_obj_set_size(dropdown, 130, 36);
+    lv_obj_set_size(dropdown, city_dropdown_width, 36);
     lv_obj_set_style_text_font(dropdown, &font_arabic_22_bold, 0);
     lv_obj_set_style_base_dir(dropdown, LV_BASE_DIR_RTL, 0);
     lv_obj_set_style_bg_color(dropdown, lv_color_hex(0xFFFFFF), 0);
@@ -254,7 +338,19 @@ static void create_ui() {
         clock_x += width;
     }
     date_label = label(home, "بانتظار ضبط الوقت عبر الشبكة", 8, 108, 304, &font_arabic_22_bold, 0xFFFFFF);
-    countdown_label = label(home, "الصلاة القادمة", 8, 143, 304, &font_arabic_22_bold, 0x000000);
+    countdown_banner = lv_obj_create(home);
+    lv_obj_set_height(countdown_banner, 30);
+    lv_obj_set_style_bg_color(countdown_banner, lv_color_white(), 0);
+    lv_obj_set_style_radius(countdown_banner, 0, 0);
+    lv_obj_set_style_border_width(countdown_banner, 0, 0);
+    lv_obj_set_style_pad_all(countdown_banner, 0, 0);
+    lv_obj_clear_flag(countdown_banner, LV_OBJ_FLAG_SCROLLABLE);
+    countdown_label = label(countdown_banner, "الصلاة القادمة", 0, 0, 280, &font_arabic_22_bold, 0x000000);
+    lv_obj_center(countdown_label);
+    countdown_time = label(countdown_banner, "", 0, 0, 80, &lv_font_montserrat_24, 0x000000);
+    lv_obj_set_style_base_dir(countdown_time, LV_BASE_DIR_LTR, 0);
+    lv_obj_align(countdown_time, LV_ALIGN_CENTER, -84, 0);
+    lv_obj_add_flag(countdown_time, LV_OBJ_FLAG_HIDDEN);
     for (int i = 0; i < 6; ++i) {
         rows[i] = lv_obj_create(home);
         lv_obj_set_pos(rows[i], 12, 190 + i * 37);
@@ -298,13 +394,38 @@ static void create_ui() {
     lv_obj_add_event_cb(brightness_slider, set_brightness, LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(brightness_slider, set_brightness, LV_EVENT_RELEASED, nullptr);
     if (!board->getBacklight()) lv_obj_add_state(brightness_slider, LV_STATE_DISABLED);
-    button(network, "الميكروفون", 30, 310, 260, show_microphone);
+    button(network, "الميكروفون", 15, 310, 140, show_microphone);
+    button(network, "مزامنة الوقت", 165, 310, 140, sync_now);
     button(network, "تغيير الشبكة", 15, 365, 140, reconfigure);
     button(network, "المبرمج", 165, 365, 140, show_developer);
     button(network, "الشاشة والأذان", 30, 415, 260, show_wake);
     button(network, "العودة للساعة", 30, 470, 260, show_home);
+    button(network, "بطاقة الذاكرة", 30, 520, 260, show_card);
     lv_obj_add_flag(network, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(network, LV_DIR_VER);
+
+    card_screen = lv_obj_create(nullptr);
+    lv_obj_set_scroll_dir(card_screen, LV_DIR_VER);
+    label(card_screen, "اختيار الأذان", 10, 8, 300, &font_arabic_28, 0x000000);
+    for (int kind = 0; kind < 2; ++kind) {
+        int y = 55 + kind * 125;
+        label(card_screen, kind == 0 ? "أذان الفجر" : "أذان بقية الصلوات", 10, y, 300, &font_arabic_22_bold, 0x000000);
+        auto dropdown = adhan_dropdowns[kind] = lv_dropdown_create(card_screen);
+        lv_obj_set_pos(dropdown, 15, y + 34);
+        lv_obj_set_size(dropdown, 290, 38);
+        lv_obj_set_style_text_font(dropdown, &font_arabic_22_bold, 0);
+        lv_obj_set_style_text_font(lv_dropdown_get_list(dropdown), &font_arabic_22_bold, 0);
+        lv_obj_set_style_base_dir(dropdown, LV_BASE_DIR_AUTO, 0);
+        lv_obj_add_event_cb(dropdown, choose_adhan, LV_EVENT_VALUE_CHANGED, nullptr);
+        auto preview = button(card_screen, "تجربة / إيقاف", 30, y + 78, 260, preview_choice);
+        // Replace the button callback so each preview identifies its selection.
+        lv_obj_remove_event_cb(preview, preview_choice);
+        lv_obj_add_event_cb(preview, preview_choice, LV_EVENT_CLICKED, kind ? card_screen : nullptr);
+    }
+    refresh_adhan_choices();
+    button(card_screen, "تحديث القائمة", 30, 315, 260, scan_card);
+    button(card_screen, "العودة للإعدادات", 30, 360, 260, show_network);
+    card_info = label(card_screen, "اختر الملف ليُحفظ تلقائيًا", 10, 405, 300, &font_arabic_22_bold, 0x000000);
 
     wake_screen = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(wake_screen, lv_color_hex(0x000000), 0);
@@ -398,11 +519,18 @@ static void manage_display() {
     uint32_t sound = prayer_microphone_last_sound();
     bool sound_active = sound && now - sound < 60000;
     bool touch_active = now - last_touch_ms.load() < 60000;
-    bool want_on = !synced || prayer_window || prayer_audio_playing() ||
+    // Initial setup remains available for three minutes, but an unavailable
+    // network must not keep the backlight on indefinitely.
+    bool want_on = (!synced && now - startup_ms < power_policy::setup_timeout_ms) || prayer_window || prayer_audio_playing() ||
         now - startup_ms < 60000 || touch_active || sound_active;
     if (want_on == screen_on) return;
     lvgl_port_lock(-1);
+    if (want_on && getCpuFrequencyMhz() != power_policy::active_cpu_mhz) {
+        const bool changed = setCpuFrequencyMhz(power_policy::active_cpu_mhz);
+        log_i("POWER_CPU mhz=%u changed=%d", unsigned(getCpuFrequencyMhz()), changed);
+    }
     screen_on = want_on;
+    lvgl_port_set_idle(!want_on);
     if (board->getBacklight()) board->getBacklight()->setBrightness(want_on ? brightness : 0);
     lvgl_port_unlock();
     log_i("SCREEN_STATE on=%d prayer_window=%d sound=%d touch=%d", want_on, prayer_window, sound_active, touch_active);
@@ -414,6 +542,10 @@ static void update_ui() {
         snprintf(buffer, sizeof(buffer), "اتصل بشبكة الجهاز\n%s\n192.168.4.1", wm_ap_ssid());
     } else if (wm_connected()) {
         snprintf(buffer, sizeof(buffer), "الشبكة متصلة\n%s\n%s\n%s", wm_ssid(), WiFi.localIP().toString().c_str(), prayer_audio_ready() ? "الصوت جاهز" : "تعذر تشغيل الصوت");
+    } else if (wm_state() == WM_STATE_OFF) {
+        snprintf(buffer, sizeof(buffer), "%s\n%s",
+            network_sync_status() == NetworkSyncStatus::success ? "تمت المزامنة" : "تعذرت المزامنة",
+            "الشبكة مطفأة لتوفير الطاقة");
     } else snprintf(buffer, sizeof(buffer), "جار الاتصال بالشبكة\n%s", wm_ssid());
     lv_label_set_text(network_info, buffer);
     if (!tm_is_synced()) return;
@@ -445,9 +577,22 @@ static void update_ui() {
         next = P_FAJR;
         remaining = 86400L - seconds + prayer_minute(c_cities[city].table, tomorrow.tm_mon+1, tomorrow.tm_mday, P_FAJR)*60L;
     }
-    if (prayer_audio_playing()) snprintf(buffer, sizeof(buffer), "الأذان يعمل - تجربة للإيقاف");
-    else snprintf(buffer, sizeof(buffer), "%s بعد %02ld:%02ld:%02ld", names[next], remaining/3600, (remaining/60)%60, remaining%60);
-    lv_label_set_text(countdown_label, buffer);
+    if (prayer_audio_playing()) {
+        lv_obj_add_flag(countdown_time, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(countdown_label, 280);
+        lv_obj_center(countdown_label);
+        lv_label_set_text(countdown_label, "الأذان يعمل - تجربة للإيقاف");
+    } else {
+        lv_obj_set_width(countdown_label, 170);
+        lv_obj_align(countdown_label, LV_ALIGN_CENTER, 42, 0);
+        lv_obj_clear_flag(countdown_time, LV_OBJ_FLAG_HIDDEN);
+        snprintf(buffer, sizeof(buffer), "أذان %s بعد", names[next]);
+        if (strcmp(lv_label_get_text(countdown_label), buffer) != 0) lv_label_set_text(countdown_label, buffer);
+        // Round up so 00:01 remains visible during the last partial minute.
+        const long minutes = (remaining + 59) / 60;
+        snprintf(buffer, sizeof(buffer), "%02ld:%02ld", minutes / 60, minutes % 60);
+        if (strcmp(lv_label_get_text(countdown_time), buffer) != 0) lv_label_set_text(countdown_time, buffer);
+    }
     for (int i = 0; i < 6; ++i) {
         bool selected = i == next;
         lv_obj_set_style_bg_color(rows[i], lv_color_hex(selected ? 0xFFE080 : 0x101820), 0);
@@ -459,6 +604,7 @@ static void update_ui() {
 static void schedule_adhan() {
     if (!tm_is_synced()) { previous_time = 0; return; }
     time_t current = time(nullptr);
+    if (current == previous_time) return;
     if (previous_time && current > previous_time && current - previous_time <= 90) {
         struct tm now;
         localtime_r(&current, &now);
@@ -474,7 +620,7 @@ static void schedule_adhan() {
             if (previous_time < due && current >= due && event != last_event) {
                 last_event = event;
                 prefs.putUInt("last_adhan", event);
-                if (!muted) prayer_audio_play();
+                if (!muted) prayer_audio_play_file(selected_adhan[i == P_FAJR ? 0 : 1].c_str(), false);
                 log_i("ADHAN_EVENT prayer=%d muted=%d", i, muted);
             }
         }
@@ -488,6 +634,11 @@ void setup() {
     prefs.begin("ptimes", false);
     city = prefs.getUChar("city", 0);
     if (city >= PRAYER_CITY_COUNT) city = 0;
+    if (!prefs.isKey("fajr_file")) prefs.putString("fajr_file", "/adhan/audio_fajr.mp3");
+    if (!prefs.isKey("adhan_file")) prefs.putString("adhan_file", "/adhan/audio_azan.mp3");
+    selected_adhan[0] = prefs.getString("fajr_file", "");
+    selected_adhan[1] = prefs.getString("adhan_file", "");
+    log_i("ADHAN_CONFIG fajr=%s other=%s", selected_adhan[0].c_str(), selected_adhan[1].c_str());
     muted = prefs.getBool("muted", false);
     last_event = prefs.getUInt("last_adhan", 0);
     brightness = constrain(prefs.getUChar("brightness", 100), 10, 100);
@@ -516,6 +667,7 @@ void setup() {
     prayer_audio_volume(prefs.getUChar("volume", 60));
     prayer_microphone_sensitivity(sound_sensitivity);
     if (audio) prayer_audio_startup_tone();
+    card_files = adhan_card_scan();
     if (!lvgl_port_init(board->getLCD(), nullptr)) { log_e("LVGL failed"); return; }
     lvgl_port_lock(-1);
     static lv_indev_drv_t input;
@@ -526,26 +678,58 @@ void setup() {
     lv_disp_set_rotation(nullptr, static_cast<lv_disp_rot_t>(rotation));
     create_ui();
     layout_home();
+    city_text_valid = verify_city_text(city_dropdown);
+    log_i("CITY_TABLE_READY cities=%u selected=%u options=%u", unsigned(PRAYER_CITY_COUNT),
+        unsigned(city), unsigned(lv_dropdown_get_option_cnt(city_dropdown)));
     lvgl_port_unlock();
     pinMode(0, INPUT_PULLUP);
     tm_init();
-    wm_init();
+    network_sync_init();
+    ui_ready = true;
     log_i("PRAYER_READY portrait=320x480 touch=%d audio=%d", touch_ready, audio);
 }
 
 void loop() {
-    wm_tick();
-    static bool ntp_started;
-    if (wm_connected() && !ntp_started) { tm_configure_ntp(); ntp_started = true; }
+    if (!ui_ready) { delay(1000); return; }
+    static bool startup_reported;
+    if (!startup_reported && millis() - startup_ms >= 5000) {
+        startup_reported = true;
+        log_i("CITY_TEXT_CHECK cities=%u shaped_and_font=%d", unsigned(PRAYER_CITY_COUNT), city_text_valid);
+        log_i("ADHAN_CARD_RESULT %s", card_files.c_str());
+    }
+    network_sync_tick();
     static bool time_reported;
     if (!time_reported && tm_is_synced()) {
         time_reported = true;
         log_i("TIME_SYNCED epoch=%lld", (long long)time(nullptr));
     }
+    lvgl_port_lock(-1);
     schedule_adhan();
+    lvgl_port_unlock();
     manage_display();
+    static bool low_clock_failed;
+    const uint32_t mic_read = prayer_microphone_last_read();
+    const bool mic_recent = prayer_microphone_ready() && mic_read &&
+        !power_policy::elapsed(millis(), mic_read, power_policy::microphone_timeout_ms);
+    if (getCpuFrequencyMhz() == power_policy::idle_cpu_mhz && !mic_recent && !low_clock_failed) {
+        low_clock_failed = true;
+        log_w("POWER_CPU fallback=80 reason=microphone_timeout");
+    }
+    const uint32_t desired_mhz = power_policy::cpu_mhz(screen_on, prayer_audio_playing(),
+        wm_state() != WM_STATE_OFF, mic_recent && !low_clock_failed);
+    if (getCpuFrequencyMhz() != desired_mhz) {
+        lvgl_port_lock(-1);
+        bool changed = setCpuFrequencyMhz(desired_mhz);
+        if (!changed && desired_mhz == power_policy::idle_cpu_mhz) {
+            low_clock_failed = true;
+            setCpuFrequencyMhz(power_policy::fallback_cpu_mhz);
+            log_w("POWER_CPU fallback=80 reason=clock_switch_failed");
+        }
+        lvgl_port_unlock();
+        log_i("POWER_CPU mhz=%u changed=%d", unsigned(getCpuFrequencyMhz()), changed);
+    }
     static uint32_t last_meter;
-    if (millis() - last_meter >= 150) {
+    if (screen_on && millis() - last_meter >= 150) {
         last_meter = millis();
         lvgl_port_lock(-1);
         if (lv_scr_act() != home &&
@@ -554,6 +738,7 @@ void loop() {
             lv_scr_load(home);
             log_i("SETTINGS_TIMEOUT home");
         }
+        if (lv_scr_act() == card_screen && prayer_audio_error()[0]) lv_label_set_text(card_info, prayer_audio_error());
         if (lv_scr_act() == microphone_screen) {
             int level = prayer_microphone_level();
             lv_bar_set_value(sound_level_bar, level * 100 / (level + 200), LV_ANIM_OFF);
@@ -561,12 +746,14 @@ void loop() {
         lvgl_port_unlock();
     }
     static uint32_t last_health;
-    if (millis() - last_health > 5000) {
+    if (millis() - last_health > 60000) {
         last_health = millis();
-        log_i("UI_HEALTH touch_polls=%u", unsigned(touch_polls));
+        log_i("UI_HEALTH touch_polls=%u wifi=%d sync=%d cpu=%u screen=%d mic_recent=%d",
+            unsigned(touch_polls), int(wm_state()), int(network_sync_status()),
+            unsigned(getCpuFrequencyMhz()), screen_on, mic_recent);
     }
     static uint32_t last_ui;
-    if (millis() - last_ui >= 1000) {
+    if (screen_on && millis() - last_ui >= 1000) {
         last_ui = millis();
         lvgl_port_lock(-1);
         update_ui();
@@ -580,6 +767,6 @@ void loop() {
         preview_audio(nullptr);
     }
     previous_button = button_state;
-    delay(10);
+    delay(screen_on || prayer_audio_playing() ? 20 : 100);
 }
 #endif

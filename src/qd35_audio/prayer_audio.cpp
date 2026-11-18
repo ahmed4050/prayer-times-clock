@@ -1,6 +1,9 @@
 #ifdef PRAYER_PORTRAIT
 #include "prayer_audio.h"
 #include "es8311.h"
+#include "sound_energy.h"
+#include "card_player.h"
+#include "../lvgl_port.h"
 #include <Arduino.h>
 #include <Wire.h>
 #include <driver/i2s_std.h>
@@ -10,13 +13,16 @@
 extern const uint8_t adhan_start[] asm("_binary_data_adhan_pcm_start");
 extern const uint8_t adhan_end[] asm("_binary_data_adhan_pcm_end");
 static i2s_chan_handle_t tx, rx;
+struct AudioCommand { uint8_t type; char path[256]; };
 static QueueHandle_t commands;
+static std::atomic<bool> file_failed{false};
 static std::atomic<bool> playing{false}, stopped{false};
 static std::atomic<uint8_t> volume{60};
 static bool ready;
 static bool microphone_ready;
 static std::atomic<uint8_t> sensitivity{60};
 static std::atomic<uint32_t> last_sound{0};
+static std::atomic<uint32_t> last_mic_read{0};
 static std::atomic<uint16_t> microphone_level{0};
 
 static void microphone_task(void *) {
@@ -24,6 +30,8 @@ static void microphone_task(void *) {
     float floor = 0;
     uint32_t frames = 0, playback_guard_frames = 0;
     unsigned loud_frames = 0;
+    uint8_t cached_sensitivity = 255;
+    float margin = 0;
     for (;;) {
         size_t bytes = 0;
         if (i2s_channel_read(rx, samples, sizeof(samples), &bytes, 500) != ESP_OK || bytes < 8) {
@@ -31,22 +39,24 @@ static void microphone_task(void *) {
             continue;
         }
         size_t count = bytes / 4;
-        double sum[2] = {}, square[2] = {};
+        const uint32_t now = millis();
+        last_mic_read = now;
+        int64_t sum[2] = {};
+        uint64_t square[2] = {};
         for (size_t i = 0; i < count; ++i) {
             for (int ch = 0; ch < 2; ++ch) {
-                double sample = samples[2*i+ch];
+                int32_t sample = samples[2*i+ch];
                 sum[ch] += sample;
-                square[ch] += sample * sample;
+                square[ch] += uint32_t(sample * sample);
             }
         }
         // Remove DC offset and accept either mono slot from the ES8311 ADC.
         float level = 0;
         for (int ch = 0; ch < 2; ++ch) {
-            double mean = sum[ch] / count;
-            level = max(level, float(sqrt(max(0.0, square[ch] / count - mean * mean))));
+            uint64_t energy = sound_variance_numerator(sum[ch], square[ch], count);
+            level = max(level, sqrtf(float(energy) / float(count * count)));
         }
         microphone_level = min(uint32_t(level), uint32_t(32767));
-        uint32_t now = millis();
         if (playing) playback_guard_frames = 50;
         if (playing || playback_guard_frames) {
             if (!playing) --playback_guard_frames;
@@ -58,7 +68,11 @@ static void microphone_task(void *) {
             if (frames == 100) log_i("MIC_CALIBRATED floor=%u", unsigned(floor));
             continue;
         }
-        float margin = 4000.0f * powf(0.01f, sensitivity.load() / 100.0f);
+        uint8_t selected_sensitivity = sensitivity.load();
+        if (selected_sensitivity != cached_sensitivity) {
+            cached_sensitivity = selected_sensitivity;
+            margin = 4000.0f * powf(0.01f, selected_sensitivity / 100.0f);
+        }
         float threshold = floor + max(margin, floor * 0.5f);
         if (level > threshold) {
             if (++loud_frames >= 3 || level > threshold * 2) last_sound = now;
@@ -67,7 +81,7 @@ static void microphone_task(void *) {
             floor += (level - floor) * 0.002f;
         }
         static uint32_t last_log;
-        if (now - last_log > 10000) {
+        if (now - last_log > 60000) {
             last_log = now;
             log_i("MIC_LEVEL=%u floor=%u threshold=%u", unsigned(level), unsigned(floor), unsigned(threshold));
         }
@@ -75,18 +89,29 @@ static void microphone_task(void *) {
 }
 
 static void audio_task(void *) {
-    uint8_t command;
+    AudioCommand request;
     int16_t stereo[512];
     for (;;) {
-        xQueueReceive(commands, &command, portMAX_DELAY);
-        stopped = false;
+        xQueueReceive(commands, &request, portMAX_DELAY);
+        uint8_t command = request.type;
+        if (getCpuFrequencyMhz() != 240) {
+            lvgl_port_lock(-1);
+            setCpuFrequencyMhz(240);
+            lvgl_port_unlock();
+        }
         const size_t samples = (adhan_end - adhan_start) / 2;
         const bool tone = command == 2;
-        const size_t limit = tone ? 4800 : command == 1 ? min(samples, size_t(8 * 8000)) : samples;
+        const size_t limit = tone ? 4800 : (command == 1 || command == 4) ? min(samples, size_t(8 * 8000)) : samples;
         log_i("AUDIO_START command=%u samples=%u", command, unsigned(limit));
         digitalWrite(1, LOW); // Board amplifier is active low.
         vTaskDelay(pdMS_TO_TICKS(30));
-        for (size_t pos = 0; pos < limit && !stopped; ) {
+        bool card_played = false;
+        if (command == 3 || command == 4) {
+            card_played = play_card_mp3(request.path, command == 4, tx, stopped, volume);
+            file_failed = !card_played;
+            if (!card_played) log_w("CARD_AUDIO fallback=embedded");
+        }
+        for (size_t pos = 0; !card_played && pos < limit && !stopped; ) {
             size_t count = min(size_t(256), limit - pos);
             const auto source = reinterpret_cast<const int16_t *>(adhan_start);
             for (size_t i = 0; i < count; ++i) {
@@ -128,6 +153,9 @@ bool prayer_audio_init() {
     if (i2s_new_channel(&channel, &tx, &rx) != ESP_OK) return false;
     i2s_std_config_t cfg = {};
     cfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(8000);
+    // The CPU can turn off the PLL at 40 MHz. XTAL keeps both I2S channels
+    // and the ES8311 master clock running across CPU frequency changes.
+    cfg.clk_cfg.clk_src = I2S_CLK_SRC_XTAL;
     cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
     cfg.gpio_cfg.mclk = GPIO_NUM_17;
     cfg.gpio_cfg.bclk = GPIO_NUM_18;
@@ -148,32 +176,54 @@ bool prayer_audio_init() {
         es8311_microphone_gain_set(codec, ES8311_MIC_GAIN_24DB) == ESP_OK) {
         microphone_ready = xTaskCreate(microphone_task, "sound_wake", 4096, nullptr, 1, nullptr) == pdPASS;
     }
-    commands = xQueueCreate(1, sizeof(uint8_t));
+    commands = xQueueCreate(1, sizeof(AudioCommand));
     if (!commands) return false;
-    ready = xTaskCreate(audio_task, "adhan", 4096, nullptr, 2, nullptr) == pdPASS;
+    ready = xTaskCreate(audio_task, "adhan", 12288, nullptr, 2, nullptr) == pdPASS;
     log_i("AUDIO_READY=%d PCM_BYTES=%u", ready, unsigned(adhan_end - adhan_start));
     log_i("MIC_READY=%d", microphone_ready);
     return ready;
 }
 bool prayer_audio_play(bool preview) {
     if (!ready || playing.exchange(true)) return false;
-    uint8_t command = preview;
+    stopped = false;
+    file_failed = false;
+    AudioCommand command = {};
+    command.type = preview;
     if (xQueueSend(commands, &command, 0) == pdTRUE) return true;
     playing = false;
     return false;
 }
 bool prayer_audio_startup_tone() {
     if (!ready || playing.exchange(true)) return false;
-    uint8_t command = 2;
+    stopped = false;
+    AudioCommand command = {};
+    command.type = 2;
     if (xQueueSend(commands, &command, 0) == pdTRUE) return true;
     playing = false;
     return false;
+}
+bool prayer_audio_play_file(const char *path, bool preview) {
+    if (!path || !path[0]) return prayer_audio_play(preview);
+    if (strlen(path) >= 256 || strncmp(path, "/adhan/", 7) != 0 || strstr(path, "..")) return false;
+    if (!ready || playing.exchange(true)) return false;
+    stopped = false;
+    file_failed = false;
+    AudioCommand command = {};
+    command.type = preview ? 4 : 3;
+    strlcpy(command.path, path, sizeof(command.path));
+    if (xQueueSend(commands, &command, 0) == pdTRUE) return true;
+    playing = false;
+    return false;
+}
+const char *prayer_audio_error() {
+    return file_failed ? "تعذر تشغيل الملف؛ استُخدم الأذان المدمج" : "";
 }
 void prayer_audio_stop() { stopped = true; }
 bool prayer_audio_playing() { return playing; }
 bool prayer_audio_ready() { return ready; }
 void prayer_audio_volume(uint8_t percent) { volume = min(percent, uint8_t(100)); }
 bool prayer_microphone_ready() { return microphone_ready; }
+uint32_t prayer_microphone_last_read() { return last_mic_read.load(); }
 void prayer_microphone_sensitivity(uint8_t percent) { sensitivity = min(percent, uint8_t(100)); }
 uint32_t prayer_microphone_last_sound() { return last_sound; }
 uint16_t prayer_microphone_level() { return microphone_level; }

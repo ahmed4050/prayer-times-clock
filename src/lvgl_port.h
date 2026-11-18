@@ -25,7 +25,11 @@
 /**
  * LVGL related parameters, can be adjusted by users
  */
-#define LVGL_PORT_TICK_PERIOD_MS                (2) // The period of the LVGL tick task, in milliseconds
+#ifdef PRAYER_PORTRAIT
+#define LVGL_PORT_TICK_PERIOD_MS                (20)
+#else
+#define LVGL_PORT_TICK_PERIOD_MS                (2)
+#endif
 
 /**
  *
@@ -184,6 +188,11 @@ bool lvgl_port_lock(int timeout_ms);
  * @return true if success, otherwise false
  */
 bool lvgl_port_unlock(void);
+
+#ifdef PRAYER_PORTRAIT
+// Call under the LVGL lock. Keep touch polling while suspending rendering.
+void lvgl_port_set_idle(bool idle);
+#endif
 
 #ifdef __cplusplus
 }

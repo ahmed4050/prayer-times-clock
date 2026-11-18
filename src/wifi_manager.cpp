@@ -7,6 +7,7 @@
 
 #include <string.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
@@ -18,7 +19,6 @@ static const IPAddress AP_NETMASK(255, 255, 255, 0);
 
 #define NVS_NS       "wifim"
 #define AP_PREFIX    "PrayerClock-"
-#define PAGE_BUF_SZ  8192
 
 static WebServer s_server(80);
 static DNSServer s_dns;
@@ -30,7 +30,6 @@ static uint32_t s_pending_reconnect = 0;
 static char s_ssid[33] = "";
 static char s_pass[65] = "";
 static char s_ap_ssid[32] = "";
-static char s_page[PAGE_BUF_SZ];
 
 static bool load_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
 {
@@ -70,8 +69,8 @@ static void clear_credentials(void)
 
 static void start_connect(const char *ssid, const char *pass)
 {
-    snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
-    snprintf(s_pass, sizeof(s_pass), "%s", pass);
+    if (ssid != s_ssid) snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
+    if (pass != s_pass) snprintf(s_pass, sizeof(s_pass), "%s", pass);
     WiFi.mode(WIFI_STA);
     WiFi.begin(s_ssid, s_pass);
     s_connect_start = millis();
@@ -80,43 +79,6 @@ static void start_connect(const char *ssid, const char *pass)
 }
 
 /* ---------------- صفحة الويب للبوابة الأسيرة ---------------- */
-
-static void page_append(const char *s)
-{
-    size_t cur = strlen(s_page);
-    size_t len = strlen(s);
-    if (cur + len + 1 < PAGE_BUF_SZ) {
-        memcpy(s_page + cur, s, len);
-        s_page[cur + len] = '\0';
-    }
-}
-
-static void url_decode(char *dst, size_t dst_len, const char *src)
-{
-    size_t di = 0;
-    while (*src && di + 1 < dst_len) {
-        char c = *src++;
-        if (c == '%' && src[0] && src[1]) {
-            auto hexv = [](char h) -> int {
-                if (h >= '0' && h <= '9') return h - '0';
-                if (h >= 'a' && h <= 'f') return h - 'a' + 10;
-                if (h >= 'A' && h <= 'F') return h - 'A' + 10;
-                return -1;
-            };
-            int a = hexv(src[0]), b = hexv(src[1]);
-            if (a >= 0 && b >= 0) {
-                dst[di++] = (char)((a << 4) | b);
-                src += 2;
-                continue;
-            }
-        } else if (c == '+') {
-            dst[di++] = ' ';
-            continue;
-        }
-        dst[di++] = c;
-    }
-    dst[di] = '\0';
-}
 
 static void url_encode(char *dst, size_t dst_len, const char *src)
 {
@@ -139,7 +101,7 @@ static void url_encode(char *dst, size_t dst_len, const char *src)
 static void html_escape(char *dst, size_t dst_len, const char *src)
 {
     size_t di = 0;
-    for (const char *p = src; *p && di + 8 < dst_len; ++p) {
+    for (const char *p = src; *p && di + 6 < dst_len; ++p) {
         switch (*p) {
         case '&':  memcpy(dst + di, "&amp;", 5);  di += 5; break;
         case '<':  memcpy(dst + di, "&lt;", 4);   di += 4; break;
@@ -151,36 +113,45 @@ static void html_escape(char *dst, size_t dst_len, const char *src)
     dst[di] = '\0';
 }
 
-static bool scan_started = false;
+enum class ScanState { pending, running, complete, failed };
+static ScanState scan_state = ScanState::pending;
+static uint32_t portal_opened_ms;
+static int scan_count;
+
+static void update_scan() {
+    if (scan_state == ScanState::pending && millis() - portal_opened_ms >= 1500) {
+        scan_state = ScanState::running;
+        const int started = WiFi.scanNetworks(true, false, false, 120);
+        if (started == WIFI_SCAN_FAILED) {
+            scan_state = ScanState::failed;
+            log_w("[wifi] scan could not start");
+        }
+    }
+    if (scan_state != ScanState::running) return;
+    const int result = WiFi.scanComplete();
+    if (result == WIFI_SCAN_RUNNING) return;
+    if (result < 0) {
+        esp_wifi_scan_stop();
+        WiFi.scanDelete();
+        scan_state = ScanState::failed;
+        log_w("[wifi] scan failed");
+    } else {
+        scan_count = result;
+        scan_state = ScanState::complete;
+        log_i("[wifi] scan complete: %d networks", result);
+    }
+}
+
+static void restart_scan() {
+    if (scan_state == ScanState::running) return;
+    WiFi.scanDelete();
+    scan_state = ScanState::pending;
+    update_scan();
+}
 
 static void web_send_config(const char *prefill_ssid)
 {
-    if (!scan_started) {
-        scan_started = true;
-        WiFi.scanNetworks(true);
-        s_server.send(200, "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-            "<meta http-equiv=\"refresh\" content=\"2\"></head>"
-            "<body style=\"background:#0B1026;color:#fff;font-family:Tahoma;text-align:center;padding:60px\">"
-            "<h2 style=\"color:#E8C766\">Scanning networks...</h2></body></html>");
-        return;
-    }
-
-    int n = WiFi.scanComplete();
-    if (n == WIFI_SCAN_RUNNING) {
-        s_server.send(200, "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-            "<meta http-equiv=\"refresh\" content=\"2\"></head>"
-            "<body style=\"background:#0B1026;color:#fff;font-family:Tahoma;text-align:center;padding:60px\">"
-            "<h2 style=\"color:#E8C766\">Scanning networks...</h2></body></html>");
-        return;
-    }
-    if (n == WIFI_SCAN_FAILED) {
-        WiFi.scanDelete();
-        n = -1;
-    }
-    scan_started = false;
-
+    const bool scanning = scan_state == ScanState::pending || scan_state == ScanState::running;
     const char *head =
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -197,41 +168,45 @@ static void web_send_config(const char *prefill_ssid)
         "</style></head><body><div class=\"card\">"
         "<h1>WiFi Setup</h1>"
         "<div class=\"info\">Tap your network to select it, then enter the password.</div>";
-    s_page[0] = '\0';
-    page_append(head);
+    s_server.sendHeader("Cache-Control", "no-store");
+    s_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    s_server.send(200, "text/html; charset=utf-8", "");
+    s_server.sendContent(head);
 
-    if (n >= 0) {
+    if (scanning) {
+        s_server.sendContent("<p class=\"info\">Searching for networks…</p>");
+    } else if (scan_state == ScanState::failed) {
+        s_server.sendContent("<p class=\"info\">Network search failed. Scan again or enter the network name manually.</p>");
+    } else {
         int shown = 0;
-        for (int i = 0; i < n && shown < 15; i++) {
-            char sbuf[33];
-            WiFi.SSID(i).toCharArray(sbuf, sizeof(sbuf));
-            if (sbuf[0] == '\0') {
-                continue;
-            }
-            char enc[96], esc[80];
-            url_encode(enc, sizeof(enc), sbuf);
-            html_escape(esc, sizeof(esc), sbuf);
-            const char *lock = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN) ? "" : " &#128274;";
-            char row[256];
-            snprintf(row, sizeof(row),
-                     "<a class=\"net\" href=\"/?ssid=%s\"><b>%s</b>%s</a>",
-                     enc, esc, lock);
-            page_append(row);
-            shown++;
+        for (int i = 0; i < scan_count; ++i) {
+            const String ssid = WiFi.SSID(i);
+            if (ssid.isEmpty() || ssid == s_ap_ssid) continue;
+            bool duplicate = false;
+            for (int j = 0; j < i && !duplicate; ++j) duplicate = WiFi.SSID(j) == ssid;
+            if (duplicate) continue;
+            char enc[32 * 3 + 1], esc[32 * 6 + 1];
+            url_encode(enc, sizeof(enc), ssid.c_str());
+            html_escape(esc, sizeof(esc), ssid.c_str());
+            const char *lock = WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "" : " &#128274;";
+            char row[384];
+            snprintf(row, sizeof(row), "<a class=\"net\" href=\"/?ssid=%s\"><b>%s</b>%s</a>", enc, esc, lock);
+            s_server.sendContent(row);
+            ++shown;
         }
-        WiFi.scanDelete();
+        if (!shown) {
+            s_server.sendContent("<p class=\"info\">No visible 2.4 GHz networks found. Scan again or enter the network name manually.</p>");
+        }
     }
 
-    char pre[96];
+    char pre[32 * 6 + 12] = "";
     if (prefill_ssid && prefill_ssid[0]) {
-        char esc[80];
+        char esc[32 * 6 + 1];
         html_escape(esc, sizeof(esc), prefill_ssid);
         snprintf(pre, sizeof(pre), "value=\"%s\"", esc);
-    } else {
-        pre[0] = '\0';
     }
 
-    char form[512];
+    char form[1000];
     snprintf(form, sizeof(form),
         "<form method=\"post\" action=\"/save\">"
         "<label>Network name (SSID)</label>"
@@ -243,32 +218,34 @@ static void web_send_config(const char *prefill_ssid)
         "<div class=\"info\">If the network is open, leave the password empty.</div>"
         "<div style=\"text-align:center;\"><a href=\"/rescan\" style=\"color:#93A5D4;text-decoration:underline\">Scan again</a>"
         " &nbsp;|&nbsp; <a href=\"/forget\" style=\"color:#E05A5A\">Forget saved network</a></div>"
-        "</div></body></html>", pre);
-    page_append(form);
-    s_server.send(200, "text/html; charset=utf-8", s_page);
+        "</div>", pre);
+    s_server.sendContent(form);
+    if (scanning) {
+        // Leave manually entered values alone if a user begins typing while scanning.
+        s_server.sendContent("<script>let editing=false;document.addEventListener('input',()=>editing=true);"
+                             "setTimeout(()=>{if(!editing)location.reload();},2000);</script>");
+    }
+    s_server.sendContent("</body></html>");
+    s_server.sendContent("");
 }
 
 static void web_handle_root(void)
 {
-    char pre[64] = "";
-    String arg = s_server.arg("ssid");
-    if (arg.length() > 0) {
-        url_decode(pre, sizeof(pre), arg.c_str());
-    }
-    web_send_config(pre);
+    // WebServer already decodes query parameters, including literal % and +.
+    const String ssid = s_server.arg("ssid");
+    web_send_config(ssid.length() <= 32 ? ssid.c_str() : "");
 }
 
 static void web_handle_save(void)
 {
-    char ssid[65] = "", pass[65] = "";
-    s_server.arg("ssid").toCharArray(ssid, sizeof(ssid));
-    s_server.arg("pass").toCharArray(pass, sizeof(pass));
-
-    if (ssid[0] == '\0') {
-        s_server.sendHeader("Location", "/");
-        s_server.send(302, "text/html", "");
+    const String ssid_arg = s_server.arg("ssid");
+    const String pass_arg = s_server.arg("pass");
+    if (ssid_arg.isEmpty() || ssid_arg.length() > 32 || pass_arg.length() > 64) {
+        s_server.send(400, "text/plain; charset=utf-8", "Enter a network name of 1–32 bytes and a password of at most 64 bytes.");
         return;
     }
+    const char *ssid = ssid_arg.c_str();
+    const char *pass = pass_arg.c_str();
     save_credentials(ssid, pass);
     s_pending_reconnect = millis() + 600;
     Serial.printf("[wifi] saved credentials for \"%s\"\n", ssid);
@@ -296,11 +273,7 @@ static void web_handle_forget(void)
 
 static void web_handle_rescan(void)
 {
-    if (WiFi.scanComplete() >= 0) {
-        WiFi.scanDelete();
-    }
-    scan_started = true;
-    WiFi.scanNetworks(true);
+    restart_scan();
     s_server.sendHeader("Location", "/");
     s_server.send(302, "text/html", "");
 }
@@ -312,8 +285,9 @@ static void start_ap(void)
     if (s_ap_active) {
         return;
     }
-    /* تخلّص من أي نقطة وصول سابقة ثم شغّل الوضع AP+STA */
-    WiFi.softAPdisconnect(true);
+    // A station still retrying a saved network can prevent an AP+STA scan.
+    WiFi.setAutoReconnect(false);
+    WiFi.mode(WIFI_OFF);
     WiFi.mode(WIFI_AP_STA);
     delay(50);
     /* اقرأ MAC الـ AP بعد تشغيل الراديو كي لا نحصل على SSID خاطئ مثل "0000" */
@@ -327,15 +301,20 @@ static void start_ap(void)
     log_i("[wifi] softAP '%s' ok=%d ip=%s", s_ap_ssid, ap_ok, WiFi.softAPIP().toString().c_str());
 
     s_dns.start(53, "*", AP_LOCAL_IP);
-    s_server.on("/", HTTP_GET, web_handle_root);
-    s_server.on("/save", HTTP_POST, web_handle_save);
-    s_server.on("/forget", HTTP_GET, web_handle_forget);
-    s_server.on("/rescan", HTTP_GET, web_handle_rescan);
-    s_server.onNotFound(web_handle_captive);
+    static bool routes_registered;
+    if (!routes_registered) {
+        s_server.on("/", HTTP_GET, web_handle_root);
+        s_server.on("/save", HTTP_POST, web_handle_save);
+        s_server.on("/forget", HTTP_GET, web_handle_forget);
+        s_server.on("/rescan", HTTP_GET, web_handle_rescan);
+        s_server.onNotFound(web_handle_captive);
+        routes_registered = true;
+    }
     s_server.begin();
 
-    /* لا نبدأ فحصاً تلقائياً هنا: الفحص يبدأ عند زيارة الصفحة فقط،
-       كي لا يزعج الفحص المتكرر اتصال/DHCP الخاص بالهاتف */
+    portal_opened_ms = millis();
+    scan_count = 0;
+    scan_state = ScanState::pending;
     s_ap_active = true;
     s_state = WM_STATE_AP_MODE;
 }
@@ -347,9 +326,8 @@ static void stop_ap(void)
     }
     s_server.close();
     s_dns.stop();
-    if (WiFi.scanComplete() >= 0) {
-        WiFi.scanDelete();
-    }
+    if (scan_state == ScanState::running) esp_wifi_scan_stop();
+    WiFi.scanDelete();
     WiFi.softAPdisconnect(true);
     s_ap_active = false;
 }
@@ -382,7 +360,11 @@ void wm_tick(void)
     switch (s_state) {
     case WM_STATE_CONNECTING:
         if (WiFi.status() == WL_CONNECTED) {
+#ifdef PRAYER_PORTRAIT
+            WiFi.setSleep(true);
+#else
             WiFi.setSleep(false);
+#endif
             s_state = WM_STATE_CONNECTED;
             Serial.printf("[wifi] connected: %s\n", WiFi.localIP().toString().c_str());
         } else if (millis() - s_connect_start >= CONNECT_TIMEOUT_MS) {
@@ -399,6 +381,7 @@ void wm_tick(void)
         break;
 
     case WM_STATE_AP_MODE:
+        update_scan();
         s_dns.processNextRequest();
         s_server.handleClient();
         if (s_pending_reconnect && millis() >= s_pending_reconnect) {
@@ -421,6 +404,16 @@ void wm_tick(void)
 WmState wm_state(void)
 {
     return s_state;
+}
+
+void wm_power_off(void)
+{
+    s_pending_reconnect = 0;
+    stop_ap();
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    s_state = WM_STATE_OFF;
 }
 
 bool wm_connected(void)
@@ -483,12 +476,7 @@ void wm_forget_network(void)
     clear_credentials();
     s_pending_reconnect = 0;
     if (s_ap_active) {
-        /* في وضع الإعداد: أعِد الفحص لتظهر الشبكات الجديدة */
-        if (WiFi.scanComplete() >= 0) {
-            WiFi.scanDelete();
-        }
-        scan_started = true;
-        WiFi.scanNetworks(true);
+        restart_scan();
     } else {
         WiFi.disconnect(true);
         WiFi.mode(WIFI_OFF);

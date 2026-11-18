@@ -1,114 +1,166 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-توليد بيانات مواقيت الصلاة من ملفات توقيت (tawkit) إلى ملف رأس C واحد.
-المدخلات: ملفات wtimes-om.*.js في مجلد DataDir.
-المخرج: prayer_data.h (جداول uint16 بالدقائق منذ منتصف الليل + سجل المدن).
-"""
-import os, re, sys
+"""Build the offline Oman tables from Tawkit's OM directory."""
+from argparse import ArgumentParser
+from calendar import monthrange
+from collections import deque
+from pathlib import Path
+import json
+import re
+import sys
 
-TAWKIT_DIR = r"C:\Users\AHMED ALQASSABI\Downloads\tawkit-9.63-html-db084\data\OM"
-OUT_HDR    = r"C:\Users\AHMED ALQASSABI\Documents\Open Code files\chats for AI in computer\PrayerTimes_ESP32S3\src\prayer_data.h"
-OUT_SRC    = r"C:\Users\AHMED ALQASSABI\Documents\Open Code files\chats for AI in computer\PrayerTimes_ESP32S3\src\prayer_data.c"
+REPO = Path(__file__).resolve().parents[1]
+BASE = {
+    "muscat": "مسقط", "nizwa": "نزوى", "salala": "صلالة", "sohar": "صحار",
+    "sur": "صور", "ibri": "عبري", "bahlaa": "بهلاء", "rostaq": "الرستاق",
+}
+DATES = [(m, d) for m in range(1, 13) for d in range(1, monthrange(2024, m)[1] + 1)]
+MONTH_CUM = [DATES.index((month, 1)) for month in range(1, 13)] + [len(DATES)]
+PRAYERS = (0, 2, 3, 4, 5)  # Sunrise is displayed but has no adhan.
+MIN_DIFFERENCE = 3
+CONSECUTIVE_DAYS = 7
+MAX_DAILY_CHANGE = 5
+ROW = re.compile(r'"(\d{2})-(\d{2})~~~~~([^"\r\n]*)"')
+TIMES = re.compile(r'(?:\d\d:\d\d\|){5}\d\d:\d\d')
+CITY = re.compile(r'"om\.([a-z0-9-]+)\.([^"\r\n]+)"')
+# A canonical filename is missing for Daleel. For Buraimi use Tawkit's
+# alternate copy with afternoon times in 24-hour form.
+FILE_ALIASES = {"daleel-field": "daleel- field", "alburaimi": "albarimi"}
+TEXT_FIXES = {
+    ("sohar", (11, 15)): ("05:10S|", "05:10|"),
+    ("alkhabora", (4, 4)): ("18:3419:45", "18:34|19:45"),
+    ("wadi-hibi", (4, 29)): ("05:41`|", "05:41|"),
+}
 
-# city key (اسم الملف) : الاسم الإنجليزي للعرض
-CITIES = [
-    ("muscat",  "Muscat"),
-    ("nizwa",   "Nizwa"),
-    ("salala",  "Salalah"),
-    ("sohar",   "Sohar"),
-    ("sur",     "Sur"),
-    ("ibri",    "Ibri"),
-    ("bahlaa",  "Bahla"),
-    ("rostaq",  "Rustaq"),
-]
-
-LINE_RE = re.compile(r'^"(\d{2})-(\d{2})~~~~~(\d{2}):(\d{2})\|(\d{2}):(\d{2})\|(\d{2}):(\d{2})\|(\d{2}):(\d{2})\|(\d{2}):(\d{2})\|(\d{2}):(\d{2})",?$')
-
-# تراكم أيام السنة (سنة كبيسة) لفهرسة (شهر, يوم) -> فهرس: index = cum[month-1] + day - 1
-MONTH_CUM = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366]
-
-# أيام كل شهر (سنة كبيسة)
-MONTH_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-
-def parse_city(key):
-    path = os.path.join(TAWKIT_DIR, f"wtimes-om.{key}.js")
+def parse_city(directory, key):
+    path = directory / f"wtimes-om.{FILE_ALIASES.get(key, key)}.js"
     rows = {}
-    with open(path, "r", encoding="utf-8") as f:
-        for raw in f:
-            m = LINE_RE.match(raw.strip())
-            if not m:
-                continue
-            mo = int(m.group(1)); da = int(m.group(2))
-            times = [(int(m.group(i)) * 60 + int(m.group(i + 1)))
-                     for i in range(3, 15, 2)]
-            rows[(mo, da)] = times
-    # تسلسل 366 يوماً وفق سنة كبيسة؛ الأيام الناقصة (29 فبراير) تُعبأ من اليوم السابق
-    seq = []
-    prev = rows[(1, 1)]
-    for mo in range(1, 13):
-        for da in range(1, MONTH_DAYS[mo - 1] + 1):
-            t = rows.get((mo, da), prev)
-            seq.append(t)
-            prev = t
-    return seq
+    previous = None
+    for month, day, raw in ROW.findall(path.read_text(encoding="utf-8-sig")):
+        date = (int(month), int(day))
+        # A second 02-09 or 02-28 immediately following February 28 is
+        # the entry occupying the February 29 slot in these files.
+        if previous == (2, 28) and date in ((2, 9), (2, 28)) and date in rows:
+            date = (2, 29)
+        fix = TEXT_FIXES.get((key, date))
+        if fix:
+            raw = raw.replace(*fix)
+        if date not in DATES or date in rows or not TIMES.fullmatch(raw):
+            raise ValueError(f"invalid or duplicate entry on {date}: {raw}")
+        hhmm = [tuple(map(int, value.split(":"))) for value in raw.split("|")]
+        if any(h >= 24 or m >= 60 for h, m in hhmm):
+            raise ValueError(f"invalid time on {date}: {raw}")
+        values = tuple(h * 60 + m for h, m in hhmm)
+        if any(a >= b for a, b in zip(values, values[1:])):
+            raise ValueError(f"times out of order on {date}: {raw}")
+        rows[date] = values
+        previous = date
+    if (2, 28) in rows:
+        rows.setdefault((2, 29), rows[(2, 28)])
+    missing = set(DATES) - rows.keys()
+    if missing:
+        raise ValueError(f"missing dates: {sorted(missing)}")
+    return tuple(rows[date] for date in DATES)
+
+def find_jumps(table):
+    return [
+        date for date, previous, current in zip(DATES, table[-1:] + table[:-1], table)
+        if max(abs(a - b) for a, b in zip(previous, current)) > MAX_DAILY_CHANGE
+    ]
+
+def sustained_distance(first, second):
+    """Largest difference maintained for seven days for one adhan."""
+    longest = 0
+    for prayer in PRAYERS:
+        window = deque(maxlen=CONSECUTIVE_DAYS)
+        for a, b in zip(first[-(CONSECUTIVE_DAYS-1):] + first,
+                        second[-(CONSECUTIVE_DAYS-1):] + second):
+            window.append(a[prayer] - b[prayer])
+            if len(window) == CONSECUTIVE_DAYS:
+                longest = max(longest, min(window), -max(window))
+    return longest
+
+def literal(value):
+    return json.dumps(value, ensure_ascii=False)
 
 def main():
-    tables = []
-    n = None
-    for key, ar in CITIES:
-        seq = parse_city(key)
-        if n is None:
-            n = len(seq)
-        elif len(seq) != n:
-            raise SystemExit(f"مشكلة عدد الأيام لـ {key}: {len(seq)} != {n}")
-        tables.append((key, ar, seq))
-        print(f"{key}: {len(seq)} يوم")
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("om_directory", type=Path)
+    args = parser.parse_args()
+    directory = args.om_directory
+    index = dict(CITY.findall((directory / "om.js").read_text(encoding="utf-8-sig")))
+    tables = {key: parse_city(directory, key) for key in BASE}
+    names = dict(BASE)
+    for key, table in tables.items():
+        jumps = find_jumps(table)
+        if jumps:
+            # Keep original timestamps with no independently confirmed replacement.
+            print(f"REVIEW existing {key}: jumps on {jumps}", file=sys.stderr)
 
-    daycount = n
+    candidates = []
+    rejected = 0
+    for key, name in index.items():
+        if key in BASE:
+            continue
+        try:
+            table = parse_city(directory, key)
+            jumps = find_jumps(table)
+            if jumps:
+                raise ValueError(f"sudden jumps on {jumps}")
+        except (OSError, ValueError) as error:
+            print(f"SKIP {key}: {error}", file=sys.stderr)
+            rejected += 1
+            continue
+        difference = min(sustained_distance(table, other) for other in tables.values())
+        candidates.append((difference, key, name, table))
 
-    hdr = []
-    hdr.append("/* بيانات مواقيت الصلاة مولّدة آلياً - لا تعدّل يدوياً */")
-    hdr.append("#pragma once")
-    hdr.append("#include <stdint.h>")
-    hdr.append("")
-    hdr.append(f"#define PRAYER_DAY_COUNT {daycount}")
-    hdr.append(f"#define PRAYER_CITY_COUNT {len(tables)}")
-    hdr.append("")
-    hdr.append("typedef struct { const char *nameAr; const uint16_t (*table)[6]; } city_reg_t;")
-    hdr.append("")
-    for key, ar, _ in tables:
-        hdr.append("extern const uint16_t p_%s[PRAYER_DAY_COUNT][6];" % key)
-    hdr.append("extern const city_reg_t c_cities[PRAYER_CITY_COUNT];")
-    hdr.append("extern const uint16_t month_cum[13];")
-    hdr.append("")
+    # Start with the most distinct schedules. A new entry must differ from
+    # every retained schedule, including previously selected new locations.
+    approximate = 0
+    for difference, key, name, table in sorted(candidates, key=lambda entry: -entry[0]):
+        if difference < MIN_DIFFERENCE or any(
+            sustained_distance(table, other) < MIN_DIFFERENCE
+            for other_key, other in tables.items() if other_key not in BASE
+        ):
+            approximate += 1
+            continue
+        tables[key] = table
+        names[key] = name
+        print(f"ADD {key}: {name}")
 
-    src = []
-    src.append("/* بيانات مواقيت الصلاة مولّدة آلياً - لا تعدّل يدوياً */")
-    src.append("#include \"prayer_data.h\"")
-    src.append("")
-    for key, ar, seq in tables:
-        src.append("const uint16_t p_%s[PRAYER_DAY_COUNT][6] = {" % key)
-        for j in range(0, len(seq), 5):
-            chunk = seq[j:j+5]
-            row = ", ".join("{%d,%d,%d,%d,%d,%d}" % tuple(t) for t in chunk)
-            src.append("    " + row + ("," if (j+5) < len(seq) else ""))
-        src.append("};")
-        src.append("")
-    src.append("const city_reg_t c_cities[PRAYER_CITY_COUNT] = {")
-    for key, ar, _ in tables:
-        src.append("    {\"%s\", p_%s}," % (ar, key))
-    src.append("};")
-    src.append("")
-    # جدول فهرسة (شهر, يوم) -> فهرس
-    src.append("const uint16_t month_cum[13] = {0,31,60,91,121,152,182,213,244,274,305,335,366};")
-    src.append("")
-
-    with open(OUT_HDR, "w", encoding="utf-8") as f:
-        f.write("\n".join(hdr))
-    with open(OUT_SRC, "w", encoding="utf-8") as f:
-        f.write("\n".join(src))
-    print("تمت الكتابة:", OUT_HDR, "و", OUT_SRC, f"- {len(tables)} مدن, {daycount} يوم")
+    # Keep the first eight indices stable for devices with a saved city.
+    keys = [*BASE, *(key for key in index if key in tables and key not in BASE)]
+    assert len(keys) <= 255
+    header = [
+        "/* بيانات مواقيت الصلاة مولّدة آلياً - لا تعدّل يدوياً */",
+        "#pragma once", "#include <stdint.h>", "",
+        f"#define PRAYER_DAY_COUNT {len(DATES)}",
+        f"#define PRAYER_CITY_COUNT {len(keys)}", "",
+        "typedef struct { const char *nameAr; const uint16_t (*table)[6]; } city_reg_t;", "",
+        "extern const city_reg_t c_cities[PRAYER_CITY_COUNT];",
+        "extern const char prayer_city_options[];",
+        "extern const uint16_t month_cum[13];", "",
+    ]
+    source = [
+        "/* بيانات مواقيت الصلاة مولّدة آلياً - لا تعدّل يدوياً */",
+        '#include "prayer_data.h"', "",
+    ]
+    symbols = {key: "p_" + key.replace("-", "_") for key in keys}
+    for key in keys:
+        table = tables[key]
+        source.append(f"static const uint16_t {symbols[key]}[PRAYER_DAY_COUNT][6] = {{")
+        for i in range(0, len(table), 5):
+            line = ", ".join("{" + ",".join(map(str, values)) + "}" for values in table[i:i+5])
+            source.append("    " + line + ",")
+        source.extend(["};", ""])
+    source.append("const city_reg_t c_cities[PRAYER_CITY_COUNT] = {")
+    source.extend(f"    {{{literal(names[key])}, {symbols[key]}}}," for key in keys)
+    source.extend(["};", "", "const char prayer_city_options[] ="])
+    source.extend(f"    {literal(names[key] + chr(10))}" for key in keys[:-1])
+    source.extend([f"    {literal(names[keys[-1]])};", "",
+                   "const uint16_t month_cum[13] = {" + ",".join(map(str, MONTH_CUM)) + "};", ""])
+    (REPO / "src/prayer_data.h").write_text("\n".join(header), encoding="utf-8", newline="\n")
+    (REPO / "src/prayer_data.c").write_text("\n".join(source), encoding="utf-8", newline="\n")
+    print(f"{len(BASE)} existing, {len(keys) - len(BASE)} added, {approximate} similar, {rejected} rejected")
 
 if __name__ == "__main__":
     main()

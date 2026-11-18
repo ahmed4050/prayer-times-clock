@@ -2,6 +2,9 @@
 .pio/
 .vscode/
 .tools/
+platformio.local.ini
+__pycache__/
+*.pyc
 
 # بيانات اعتماد
 include/secrets.h

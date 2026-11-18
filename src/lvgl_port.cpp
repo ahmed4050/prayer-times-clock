@@ -791,6 +791,22 @@ static void lvgl_port_task(void *arg)
     }
 }
 
+#ifdef PRAYER_PORTRAIT
+void lvgl_port_set_idle(bool idle)
+{
+    auto refresh = _lv_disp_get_refr_timer(nullptr);
+    lv_disp_enable_invalidation(nullptr, !idle);
+    if (idle) lv_timer_pause(refresh);
+    else {
+        lv_timer_resume(refresh);
+        lv_timer_ready(refresh);
+        lv_obj_invalidate(lv_scr_act());
+    }
+    for (auto input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input))
+        lv_timer_set_period(input->driver->read_timer, idle ? 50 : LV_INDEV_DEF_READ_PERIOD);
+}
+#endif
+
 IRAM_ATTR bool onDrawBitmapFinishCallback(void *user_data)
 {
     lv_disp_drv_t *drv = (lv_disp_drv_t *)user_data;

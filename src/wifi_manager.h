@@ -20,6 +20,9 @@ enum WmState {
 /* تهيئة النظام: تحميل الإعدادات وبدء محاولة الاتصال أو دخول وضع الإعداد. */
 void wm_init(void);
 
+/* Stop radio and setup portal without erasing saved credentials. */
+void wm_power_off(void);
+
 /* يُستدعى دورياً في loop: يتابع الحالة ويدير خادم البوابة الأسيرة. */
 void wm_tick(void);
 

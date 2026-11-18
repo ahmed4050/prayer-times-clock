@@ -299,17 +299,6 @@ static void screen_press_cb(lv_event_t *e)
     }
 }
 
-/* قائمة المدن العمانية (الترتيب مطابق لـ c_cities) */
-static const char city_options[] =
-    "Muscat\n"
-    "Nizwa\n"
-    "Salalah\n"
-    "Sohar\n"
-    "Sur\n"
-    "Ibri\n"
-    "Bahla\n"
-    "Rustaq";
-
 /* اختيار مدينة من القائمة المنسدلة */
 static void city_dd_cb(lv_event_t *e)
 {
@@ -703,13 +692,14 @@ void ui_create(void)
 
     /* قائمة منسدلة لاختيار المدينة (مركز شريط الرأس) */
     dd_city = lv_dropdown_create(header);
-    lv_dropdown_set_options_static(dd_city, city_options);
+    lv_dropdown_set_options(dd_city, prayer_city_options);
     lv_dropdown_set_selected(dd_city, g_city);
     lv_dropdown_set_symbol(dd_city, NULL);
     lv_dropdown_set_dir(dd_city, LV_DIR_BOTTOM);
-    lv_obj_set_size(dd_city, 170, 40);
+    lv_obj_set_size(dd_city, 235, 40);
     lv_obj_center(dd_city);
     lv_obj_set_style_text_font(dd_city, &font_arabic_28, 0);
+    lv_obj_set_style_base_dir(dd_city, LV_BASE_DIR_RTL, 0);
     lv_obj_set_style_text_color(dd_city, C_GOLD, 0);
     lv_obj_set_style_bg_opa(dd_city, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(dd_city, C_GOLD, 0);
@@ -719,6 +709,7 @@ void ui_create(void)
     lv_obj_set_style_pad_right(dd_city, 10, 0);
     lv_obj_t *dd_list = lv_dropdown_get_list(dd_city);
     lv_obj_set_style_text_font(dd_list, &font_arabic_22, LV_PART_MAIN);
+    lv_obj_set_style_base_dir(dd_list, LV_BASE_DIR_RTL, 0);
     lv_obj_set_style_text_color(dd_list, C_TEXT, LV_PART_MAIN);
     lv_obj_set_style_bg_color(dd_list, C_CARD, LV_PART_MAIN);
     lv_obj_set_style_border_color(dd_list, C_GOLD, LV_PART_MAIN);
