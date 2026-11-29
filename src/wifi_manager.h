@@ -41,6 +41,9 @@ const char *wm_ssid(void);
 /* اسم نقطة الوصول في وضع الإعداد. */
 const char *wm_ap_ssid(void);
 
+/* كلمة مرور نقطة الوصول في وضع الإعداد. */
+const char *wm_ap_password(void);
+
 /* IP نقطة الوصول في وضع الإعداد. */
 IPAddress wm_ap_ip(void);
 

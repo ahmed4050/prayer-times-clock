@@ -375,7 +375,8 @@ static void create_ui() {
     lv_obj_clear_flag(network, LV_OBJ_FLAG_SCROLLABLE);
     label(network, "الإعدادات", 10, 8, 300, &font_arabic_28, 0x000000);
     network_info = label(network, "", 15, 50, 290, &font_arabic_22_bold, 0xFFFFFF);
-    lv_obj_set_height(network_info, 100);
+    // Four 26 px lines need 104 px; a shorter label replaces the end of the text with dots.
+    lv_obj_set_height(network_info, 108);
     lv_label_set_long_mode(network_info, LV_LABEL_LONG_DOT);
     label(network, "مستوى الصوت", 15, 160, 290, &font_arabic_22_bold, 0x000000);
     auto slider = lv_slider_create(network);
@@ -539,7 +540,7 @@ static void manage_display() {
 static void update_ui() {
     char buffer[240];
     if (wm_state() == WM_STATE_AP_MODE) {
-        snprintf(buffer, sizeof(buffer), "اتصل بشبكة الجهاز\n%s\n192.168.4.1", wm_ap_ssid());
+        snprintf(buffer, sizeof(buffer), "اتصل بشبكة الجهاز\n%s\nكلمة المرور: %s\n192.168.4.1", wm_ap_ssid(), wm_ap_password());
     } else if (wm_connected()) {
         snprintf(buffer, sizeof(buffer), "الشبكة متصلة\n%s\n%s\n%s", wm_ssid(), WiFi.localIP().toString().c_str(), prayer_audio_ready() ? "الصوت جاهز" : "تعذر تشغيل الصوت");
     } else if (wm_state() == WM_STATE_OFF) {
@@ -596,8 +597,8 @@ static void update_ui() {
     for (int i = 0; i < 6; ++i) {
         bool selected = i == next;
         lv_obj_set_style_bg_color(rows[i], lv_color_hex(selected ? 0xFFE080 : 0x101820), 0);
-        lv_obj_set_style_text_color(times_label[i], lv_color_hex(selected ? 0x000000 : 0xFFFFFF), 0);
-        lv_obj_set_style_text_color(row_names[i], lv_color_hex(selected ? 0x000000 : 0xFFFFFF), 0);
+        lv_obj_set_style_text_color(times_label[i], lv_color_hex(selected ? 0x0A0F2E : 0xFFFFFF), 0);
+        lv_obj_set_style_text_color(row_names[i], lv_color_hex(selected ? 0x0A0F2E : 0xFFFFFF), 0);
     }
 }
 

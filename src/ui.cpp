@@ -449,9 +449,11 @@ static void wm_update_labels(void)
     }
     lv_label_set_text(wm_line2, buf2);
 
-    lv_label_set_text(wm_line3, in_ap
-        ? "Then open a browser at:"
-        : "Tap 'Change Network' to reconfigure");
+    if (in_ap) {
+        lv_label_set_text_fmt(wm_line3, "Password: %s\nthen open http://192.168.4.1", wm_ap_password());
+    } else {
+        lv_label_set_text(wm_line3, "Tap 'Change Network' to reconfigure");
+    }
     lv_obj_set_style_text_color(wm_line3, C_DIM, 0);
 
     char buf4[96];

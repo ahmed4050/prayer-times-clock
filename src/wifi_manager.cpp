@@ -20,6 +20,13 @@ static const IPAddress AP_NETMASK(255, 255, 255, 0);
 #define NVS_NS       "wifim"
 #define AP_PREFIX    "PrayerClock-"
 
+#ifndef AP_PASSWORD
+#error "AP_PASSWORD is missing from include/secrets.h (see include/secrets.example.h)"
+#endif
+// WPA2 accepts 8 to 63 characters; any other length stops the setup network from starting.
+static_assert(sizeof(AP_PASSWORD) - 1 >= 8 && sizeof(AP_PASSWORD) - 1 <= 63,
+              "AP_PASSWORD must be 8 to 63 characters");
+
 static WebServer s_server(80);
 static DNSServer s_dns;
 static bool s_ap_active = false;
@@ -217,9 +224,13 @@ static void web_send_config(const char *prefill_ssid)
         "</form>"
         "<div class=\"info\">If the network is open, leave the password empty.</div>"
         "<div style=\"text-align:center;\"><a href=\"/rescan\" style=\"color:#93A5D4;text-decoration:underline\">Scan again</a>"
-        " &nbsp;|&nbsp; <a href=\"/forget\" style=\"color:#E05A5A\">Forget saved network</a></div>"
-        "</div>", pre);
+        " &nbsp;|&nbsp; ", pre);
     s_server.sendContent(form);
+    s_server.sendContent(
+        "<form method=\"post\" action=\"/forget\" style=\"display:inline\">"
+        "<button type=\"submit\" style=\"width:auto;padding:0;margin:0;background:none;color:#E05A5A;"
+        "font-size:16px;text-decoration:underline\">Forget saved network</button></form></div>"
+        "</div>");
     if (scanning) {
         // Leave manually entered values alone if a user begins typing while scanning.
         s_server.sendContent("<script>let editing=false;document.addEventListener('input',()=>editing=true);"
@@ -268,7 +279,7 @@ static void web_handle_forget(void)
 {
     wm_forget_network();
     s_server.sendHeader("Location", "/");
-    s_server.send(302, "text/html", "");
+    s_server.send(303, "text/html", "");
 }
 
 static void web_handle_rescan(void)
@@ -296,7 +307,7 @@ static void start_ap(void)
     snprintf(s_ap_ssid, sizeof(s_ap_ssid), AP_PREFIX "%02X%02X", mac[4], mac[5]);
 
     WiFi.softAPConfig(AP_LOCAL_IP, AP_GATEWAY, AP_NETMASK);
-    bool ap_ok = WiFi.softAP(s_ap_ssid);
+    bool ap_ok = WiFi.softAP(s_ap_ssid, AP_PASSWORD);
     WiFi.setSleep(false);
     log_i("[wifi] softAP '%s' ok=%d ip=%s", s_ap_ssid, ap_ok, WiFi.softAPIP().toString().c_str());
 
@@ -305,7 +316,7 @@ static void start_ap(void)
     if (!routes_registered) {
         s_server.on("/", HTTP_GET, web_handle_root);
         s_server.on("/save", HTTP_POST, web_handle_save);
-        s_server.on("/forget", HTTP_GET, web_handle_forget);
+        s_server.on("/forget", HTTP_POST, web_handle_forget);
         s_server.on("/rescan", HTTP_GET, web_handle_rescan);
         s_server.onNotFound(web_handle_captive);
         routes_registered = true;
@@ -443,6 +454,11 @@ const char *wm_ssid(void)
 const char *wm_ap_ssid(void)
 {
     return s_ap_ssid;
+}
+
+const char *wm_ap_password(void)
+{
+    return AP_PASSWORD;
 }
 
 IPAddress wm_ap_ip(void)
