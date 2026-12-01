@@ -57,9 +57,9 @@ static lv_obj_t *home, *network, *date_label, *countdown_banner, *countdown_labe
 static lv_obj_t *clock_slots[8];
 static char displayed_clock[] = "--:--:--";
 static lv_obj_t *rows[6], *times_label[6], *row_names[6], *network_info, *mute_label;
-static lv_obj_t *brightness_caption;
+static lv_obj_t *volume_caption, *brightness_caption, *idle_caption, *always_on_label;
 static lv_obj_t *developer_screen;
-static lv_obj_t *card_screen, *card_info;
+static lv_obj_t *card_screen, *card_info, *display_screen;
 static String card_files;
 static String selected_adhan[2];
 static lv_obj_t *adhan_dropdowns[2];
@@ -69,7 +69,9 @@ static std::atomic<uint32_t> last_touch_ms{0};
 static bool screen_on = true;
 static bool ui_ready;
 static uint32_t startup_ms;
-static uint8_t brightness = 100;
+static uint8_t brightness = 25;
+static uint16_t idle_off_seconds = 60;
+static bool always_on;
 static uint32_t last_event;
 static time_t previous_time;
 static esp_panel::board::Board *board;
@@ -167,6 +169,7 @@ static void select_city(lv_event_t *event) {
     previous_time = 0;
 }
 static void show_network(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(network); }
+static void show_display(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(display_screen); }
 static void show_developer(lv_event_t *) {
     settings_opened_ms = millis();
     lv_scr_load(developer_screen);
@@ -223,7 +226,8 @@ static void show_card(lv_event_t *) {
 static void set_volume(lv_event_t *event) {
     auto value = lv_slider_get_value(lv_event_get_target(event));
     prayer_audio_volume(value);
-    prefs.putUChar("volume", value);
+    lv_label_set_text_fmt(volume_caption, "مستوى الصوت %u%%", unsigned(value));
+    if (lv_event_get_code(event) == LV_EVENT_RELEASED) prefs.putUChar("volume", value);
 }
 static void set_brightness(lv_event_t *event) {
     brightness = lv_slider_get_value(lv_event_get_target(event));
@@ -233,6 +237,16 @@ static void set_brightness(lv_event_t *event) {
         prefs.putUChar("brightness", brightness);
         log_i("BRIGHTNESS_SAVED=%u", unsigned(brightness));
     }
+}
+static void set_idle_off(lv_event_t *event) {
+    idle_off_seconds = lv_slider_get_value(lv_event_get_target(event));
+    lv_label_set_text_fmt(idle_caption, "الانطفاء بعد الخمول: %u ثانية", unsigned(idle_off_seconds));
+    if (lv_event_get_code(event) == LV_EVENT_RELEASED) prefs.putUShort("idle_off", idle_off_seconds);
+}
+static void toggle_always_on(lv_event_t *) {
+    always_on = !always_on;
+    prefs.putBool("always_on", always_on);
+    lv_label_set_text(always_on_label, always_on ? "تشغيل دائم للشاشة: نعم" : "تشغيل دائم للشاشة: لا");
 }
 static void set_sensitivity(lv_event_t *event) {
     sound_sensitivity = lv_slider_get_value(lv_event_get_target(event));
@@ -378,32 +392,54 @@ static void create_ui() {
     // Four 26 px lines need 104 px; a shorter label replaces the end of the text with dots.
     lv_obj_set_height(network_info, 108);
     lv_label_set_long_mode(network_info, LV_LABEL_LONG_DOT);
-    label(network, "مستوى الصوت", 15, 160, 290, &font_arabic_22_bold, 0x000000);
-    auto slider = lv_slider_create(network);
-    lv_obj_set_pos(slider, 35, 201);
+    button(network, "مزامنة الوقت", 15, 160, 140, sync_now);
+    button(network, "الشاشة والصوت", 165, 160, 140, show_display);
+    button(network, "الشاشة والأذان", 15, 215, 140, show_wake);
+    button(network, "الميكروفون", 165, 215, 140, show_microphone);
+    button(network, "بطاقة الذاكرة", 15, 270, 140, show_card);
+    button(network, "تغيير الشبكة", 165, 270, 140, reconfigure);
+    button(network, "العودة للساعة", 15, 325, 140, show_home);
+    button(network, "المبرمج", 165, 325, 140, show_developer);
+    lv_obj_add_flag(network, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(network, LV_DIR_VER);
+
+    display_screen = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(display_screen, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(display_screen, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(display_screen, LV_OBJ_FLAG_SCROLLABLE);
+    label(display_screen, "الشاشة والصوت", 10, 8, 300, &font_arabic_28, 0x000000);
+    volume_caption = label(display_screen, "", 15, 70, 290, &font_arabic_22_bold, 0x000000);
+    lv_label_set_text_fmt(volume_caption, "مستوى الصوت %u%%", unsigned(constrain(prefs.getUChar("volume", 15), 1, 25)));
+    auto slider = lv_slider_create(display_screen);
+    lv_obj_set_pos(slider, 35, 111);
     style_slider(slider);
-    lv_slider_set_range(slider, 10, 100);
-    lv_slider_set_value(slider, prefs.getUChar("volume", 60), LV_ANIM_OFF);
+    lv_slider_set_range(slider, 1, 25);
+    lv_slider_set_value(slider, constrain(prefs.getUChar("volume", 15), 1, 25), LV_ANIM_OFF);
+    lv_obj_add_event_cb(slider, set_volume, LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(slider, set_volume, LV_EVENT_RELEASED, nullptr);
-    brightness_caption = label(network, "", 15, 230, 290, &font_arabic_22_bold, 0x000000);
+    brightness_caption = label(display_screen, "", 15, 170, 290, &font_arabic_22_bold, 0x000000);
     lv_label_set_text_fmt(brightness_caption, "سطوع الشاشة %u%%", unsigned(brightness));
-    auto brightness_slider = lv_slider_create(network);
-    lv_obj_set_pos(brightness_slider, 35, 273);
+    auto brightness_slider = lv_slider_create(display_screen);
+    lv_obj_set_pos(brightness_slider, 35, 211);
     style_slider(brightness_slider);
-    lv_slider_set_range(brightness_slider, 10, 100);
+    lv_slider_set_range(brightness_slider, 1, 25);
     lv_slider_set_value(brightness_slider, brightness, LV_ANIM_OFF);
     lv_obj_add_event_cb(brightness_slider, set_brightness, LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(brightness_slider, set_brightness, LV_EVENT_RELEASED, nullptr);
     if (!board->getBacklight()) lv_obj_add_state(brightness_slider, LV_STATE_DISABLED);
-    button(network, "الميكروفون", 15, 310, 140, show_microphone);
-    button(network, "مزامنة الوقت", 165, 310, 140, sync_now);
-    button(network, "تغيير الشبكة", 15, 365, 140, reconfigure);
-    button(network, "المبرمج", 165, 365, 140, show_developer);
-    button(network, "الشاشة والأذان", 30, 415, 260, show_wake);
-    button(network, "العودة للساعة", 30, 470, 260, show_home);
-    button(network, "بطاقة الذاكرة", 30, 520, 260, show_card);
-    lv_obj_add_flag(network, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(network, LV_DIR_VER);
+    idle_caption = label(display_screen, "", 15, 280, 290, &font_arabic_22_bold, 0x000000);
+    lv_label_set_text_fmt(idle_caption, "الانطفاء بعد الخمول: %u ثانية", unsigned(idle_off_seconds));
+    auto idle_slider = lv_slider_create(display_screen);
+    lv_obj_set_pos(idle_slider, 35, 321);
+    style_slider(idle_slider);
+    lv_slider_set_range(idle_slider, 0, 300);
+    lv_slider_set_value(idle_slider, idle_off_seconds, LV_ANIM_OFF);
+    lv_obj_add_event_cb(idle_slider, set_idle_off, LV_EVENT_VALUE_CHANGED, nullptr);
+    lv_obj_add_event_cb(idle_slider, set_idle_off, LV_EVENT_RELEASED, nullptr);
+    auto always_on_button = button(display_screen, "", 30, 380, 260, toggle_always_on);
+    always_on_label = lv_obj_get_child(always_on_button, 0);
+    lv_label_set_text(always_on_label, always_on ? "تشغيل دائم للشاشة: نعم" : "تشغيل دائم للشاشة: لا");
+    button(display_screen, "رجوع للإعدادات", 30, 430, 260, show_network);
 
     card_screen = lv_obj_create(nullptr);
     lv_obj_set_scroll_dir(card_screen, LV_DIR_VER);
@@ -518,12 +554,12 @@ static void manage_display() {
         prayer_window = prayer_window_active(tm_seconds_of_day(&local), times, before_minutes, after_minutes);
     }
     uint32_t sound = prayer_microphone_last_sound();
-    bool sound_active = sound && now - sound < 60000;
-    bool touch_active = now - last_touch_ms.load() < 60000;
+    bool sound_active = sound && now - sound < idle_off_seconds * 1000UL;
+    bool touch_active = now - last_touch_ms.load() < idle_off_seconds * 1000UL;
     // Initial setup remains available for three minutes, but an unavailable
     // network must not keep the backlight on indefinitely.
     bool want_on = (!synced && now - startup_ms < power_policy::setup_timeout_ms) || prayer_window || prayer_audio_playing() ||
-        now - startup_ms < 60000 || touch_active || sound_active;
+        always_on || now - startup_ms < 60000 || touch_active || sound_active;
     if (want_on == screen_on) return;
     lvgl_port_lock(-1);
     if (want_on && getCpuFrequencyMhz() != power_policy::active_cpu_mhz) {
@@ -642,11 +678,13 @@ void setup() {
     log_i("ADHAN_CONFIG fajr=%s other=%s", selected_adhan[0].c_str(), selected_adhan[1].c_str());
     muted = prefs.getBool("muted", false);
     last_event = prefs.getUInt("last_adhan", 0);
-    brightness = constrain(prefs.getUChar("brightness", 100), 10, 100);
+    brightness = constrain(prefs.getUChar("brightness", 25), 1, 25);
     sound_sensitivity = constrain(prefs.getUChar("sound_sens", 60), 0, 100);
     rotation = prefs.getUChar("rotation", 0) % 4;
     before_minutes = constrain(prefs.getUShort("wake_before", 20), 0, 120);
     after_minutes = constrain(prefs.getUShort("wake_after", 20), 0, 120);
+    idle_off_seconds = constrain(prefs.getUShort("idle_off", 60), 0, 300);
+    always_on = prefs.getBool("always_on", false);
     board = new esp_panel::board::Board();
     board->init();
     if (!board->begin()) { log_e("Display initialization failed"); return; }
@@ -665,7 +703,7 @@ void setup() {
     if (touch_ready) touch_read_register(9, &max_points, 1);
     log_i("TOUCH_READY=%d points=%u", touch_ready, max_points);
     bool audio = prayer_audio_init();
-    prayer_audio_volume(prefs.getUChar("volume", 60));
+    prayer_audio_volume(constrain(prefs.getUChar("volume", 15), 1, 25));
     prayer_microphone_sensitivity(sound_sensitivity);
     if (audio) prayer_audio_startup_tone();
     card_files = adhan_card_scan();
