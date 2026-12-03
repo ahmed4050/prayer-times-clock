@@ -73,7 +73,9 @@ static int8_t prayer_offset[P_COUNT];
 static uint8_t adhan_mask = 0x3F;
 static bool quiet_on;
 static uint8_t quiet_from = 23, quiet_to = 5;
-static lv_obj_t *volume_slider, *mic_slider;
+static lv_obj_t *volume_slider, *mic_slider, *update_label;
+static String latest_tag;
+static String update_text();
 static WebServer web_server(80);
 static bool web_running, web_routes_set;
 
@@ -424,6 +426,9 @@ static void create_ui() {
     button(network, "العودة للساعة", 15, 325, 140, show_home);
     button(network, "المبرمج", 165, 325, 140, show_developer);
     button(network, "صفحة الويب", 30, 370, 260, open_web);
+    latest_tag = prefs.getString("latest_tag", "");
+    update_label = label(network, "", 15, 418, 290, &font_arabic_22_bold, 0x000000);
+    lv_label_set_text(update_label, update_text().c_str());
     lv_obj_add_flag(network, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(network, LV_DIR_VER);
 
@@ -695,6 +700,7 @@ static void schedule_adhan() {
 
 static String ota_get(const String &url, int *status = nullptr) {
     auto secure = std::make_unique<WiFiClientSecure>();
+    secure->setInsecure();
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("PrayerClock");
@@ -746,6 +752,7 @@ static String ota_update_now() {
     if (expected.length() != 64) return "ملف البصمة غير صالح";
 
     auto secure = std::make_unique<WiFiClientSecure>();
+    secure->setInsecure();
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("PrayerClock");
@@ -796,6 +803,26 @@ static String ota_update_now() {
     if (!Update.end(true)) return "فشل حفظ التحديث";
     log_i("OTA installed tag=%s", tag.c_str());
     return "تم التحديث إلى " + tag + "، جارٍ إعادة التشغيل";
+}
+
+static String update_text() {
+    String text = String("الإصدار الحالي: ") + FW_VERSION;
+    if (!latest_tag.isEmpty() && latest_tag != FW_VERSION) text += "  |  يوجد تحديث: " + latest_tag;
+    return text;
+}
+
+static void ota_refresh_latest() {
+    const String json = ota_get(OTA_RELEASE_API);
+    const int at = json.indexOf("\"tag_name\":\"");
+    if (at < 0) return;
+    const int from = at + 12;
+    latest_tag = json.substring(from, json.indexOf('"', from));
+    prefs.putString("latest_tag", latest_tag);
+    const String text = update_text();
+    lvgl_port_lock(-1);
+    lv_label_set_text(update_label, text.c_str());
+    lvgl_port_unlock();
+    log_i("OTA_LATEST tag=%s", latest_tag.c_str());
 }
 
 static bool web_authorized() {
@@ -872,7 +899,8 @@ static void web_handle_root() {
     p += "<div>الصلاة القادمة: <b>" + String(names[next]) + "</b> الساعة " + web_time(today[next]) + "</div>";
     p += "<div>عنوان الجهاز: " + WiFi.localIP().toString() + "</div>";
     p += String("<div>الإصدار: ") + FW_VERSION + "</div>";
-    p += "<div><a href='/update'>التحقق من تحديث البرنامج وتثبيته</a></div></div>";
+    p += "<div><a href='/update'>التحقق من تحديث البرنامج وتثبيته</a></div>";
+    p += "<div><a href='/developer'>معلومات المبرمج</a></div></div>";
 
     p += "<form method='post' action='/save'>";
 
@@ -1006,6 +1034,21 @@ static void web_handle_month() {
     web_server.send(200, "text/html; charset=utf-8", p);
 }
 
+static void web_handle_developer() {
+    if (!web_authorized()) return;
+    const String page = "<!DOCTYPE html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
+                        "<meta name='viewport' content='width=device-width,initial-scale=1'><title>معلومات المبرمج</title><style>"
+                        "body{font-family:Tahoma,Arial,sans-serif;background:#0B1026;color:#fff;padding:20px}"
+                        ".card{background:#141E3F;border-radius:12px;padding:16px;max-width:520px;margin:12px auto}"
+                        "h2{color:#E8C766}a{color:#E8C766}"
+                        "</style></head><body><div class='card'><h2>معلومات المبرمج</h2>"
+                        "<p>الاسم: Ahmed Alqassabi</p>"
+                        "<p>الهاتف: 99848382</p>"
+                        "<p>البريد: <a href='mailto:ahmed4050@gmail.com'>ahmed4050@gmail.com</a></p>"
+                        "<p><a href='/'>رجوع</a></p></div></body></html>";
+    web_server.send(200, "text/html; charset=utf-8", page);
+}
+
 static void web_handle_update() {
     if (!web_authorized()) return;
     const String result = ota_update_now();
@@ -1029,13 +1072,19 @@ static void web_handle_test() {
 }
 
 static void web_tick() {
+    static bool update_checked;
     if (wm_connected()) {
+        if (!update_checked) {
+            update_checked = true;
+            ota_refresh_latest();
+        }
         if (!web_routes_set) {
             web_server.on("/", HTTP_GET, web_handle_root);
             web_server.on("/save", HTTP_POST, web_handle_save);
             web_server.on("/month", HTTP_GET, web_handle_month);
             web_server.on("/test", HTTP_GET, web_handle_test);
             web_server.on("/update", HTTP_GET, web_handle_update);
+            web_server.on("/developer", HTTP_GET, web_handle_developer);
             web_routes_set = true;
         }
         if (!web_running) {
@@ -1044,9 +1093,12 @@ static void web_tick() {
             log_i("WEB_PANEL started ip=%s", WiFi.localIP().toString().c_str());
         }
         web_server.handleClient();
-    } else if (web_running) {
-        web_server.stop();
-        web_running = false;
+    } else {
+        update_checked = false;
+        if (web_running) {
+            web_server.stop();
+            web_running = false;
+        }
     }
 }
 
