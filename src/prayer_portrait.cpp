@@ -693,14 +693,19 @@ static void schedule_adhan() {
     previous_time = current;
 }
 
-static String ota_get(const String &url) {
+static String ota_get(const String &url, int *status = nullptr) {
     auto secure = std::make_unique<WiFiClientSecure>();
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("PrayerClock");
     String body;
-    if (http.begin(*secure, url) && http.GET() == 200) body = http.getString();
+    int code = 0;
+    if (http.begin(*secure, url)) {
+        code = http.GET();
+        if (code == 200) body = http.getString();
+    }
     http.end();
+    if (status) *status = code;
     return body;
 }
 
@@ -718,8 +723,12 @@ static String ota_update_now() {
     if (!wm_connected()) return "الشبكة غير متصلة";
     if (prayer_audio_playing()) return "الأذان يعمل الآن، حاول بعد قليل";
 
-    const String json = ota_get(OTA_RELEASE_API);
-    if (json.isEmpty()) return "تعذر الاتصال بـ GitHub";
+    int status = 0;
+    const String json = ota_get(OTA_RELEASE_API, &status);
+    if (json.isEmpty()) {
+        if (status == 404) return "لا يوجد إصدار منشور على GitHub بعد";
+        return "تعذر الاتصال بـ GitHub (رمز " + String(status) + ")";
+    }
     const int tag_at = json.indexOf("\"tag_name\":\"");
     if (tag_at < 0) return "تعذر قراءة رقم الإصدار";
     const int tag_from = tag_at + 12;
