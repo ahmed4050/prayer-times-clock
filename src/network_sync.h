@@ -6,4 +6,6 @@ void network_sync_tick();
 // Safe to call from LVGL callbacks; network work runs in the Arduino loop.
 void network_sync_request();
 void network_setup_request();
+// Keeps Wi-Fi on for the settings web page for a limited time.
+void network_web_request();
 NetworkSyncStatus network_sync_status();

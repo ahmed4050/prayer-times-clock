@@ -1,5 +1,13 @@
 #pragma once
 
+/* رقم الإصدار يُحدَّث تلقائياً من اسم الوسم (tag) عند النشر، انظر .github/workflows/release.yml */
+#define FW_VERSION "v1.0.0"
+
+/* مصدر التحديثات: إصدارات GitHub العامة للمستودع */
+#define OTA_RELEASE_API "https://api.github.com/repos/ahmed4050/prayer-times-clock/releases/latest"
+#define OTA_ASSET_NAME  "firmware-QD35.bin"
+#define OTA_SHA_NAME    "firmware-QD35.sha256"
+
 /* خوادم NTP */
 #define NTP_SERVER1   "pool.ntp.org"
 #define NTP_SERVER2   "time.google.com"

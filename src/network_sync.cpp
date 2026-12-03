@@ -24,12 +24,22 @@ static void stop_ntp() {
     ntp_started = false;
 }
 
+static uint32_t web_until_ms;
+
+static bool web_window_open() {
+    return web_until_ms && uint32_t(web_until_ms - millis()) < power_policy::web_window_ms;
+}
+
 static void finish(bool success) {
     stop_ntp();
-    wm_power_off();
     active = false;
     idle_since_ms = millis();
     status = success ? NetworkSyncStatus::success : NetworkSyncStatus::failed;
+    if (web_window_open()) {
+        log_i("POWER_SYNC result=%s wifi=ON web_window=1", success ? "success" : "failed");
+        return;
+    }
+    wm_power_off();
     log_i("POWER_SYNC result=%s wifi=OFF next_in_hours=24", success ? "success" : "failed");
 }
 
@@ -60,12 +70,26 @@ void network_sync_init() {
 }
 void network_sync_request() { request = 1; }
 void network_setup_request() { request = 2; }
+void network_web_request() { request = 3; }
 NetworkSyncStatus network_sync_status() { return status.load(); }
 
 void network_sync_tick() {
     unsigned requested = request.exchange(0);
-    if (requested) begin(requested == 2);
+    if (requested == 3) {
+        web_until_ms = millis() + power_policy::web_window_ms;
+        if (!active) begin(false);
+    } else if (requested) {
+        begin(requested == 2);
+    }
     if (!active) {
+        if (web_window_open()) {
+            wm_tick();
+            return;
+        }
+        if (web_until_ms) {
+            web_until_ms = 0;
+            wm_power_off();
+        }
         if (power_policy::elapsed(millis(), idle_since_ms, power_policy::sync_interval_ms))
             begin(false);
         else return;

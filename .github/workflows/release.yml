@@ -1,0 +1,44 @@
+name: Release firmware
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Write version and secrets
+        env:
+          AP_PASSWORD: ${{ secrets.AP_PASSWORD }}
+        run: |
+          sed -i "s/#define FW_VERSION .*/#define FW_VERSION \"${GITHUB_REF_NAME}\"/" include/config.h
+          printf '#pragma once\n#define WIFI_SSID "YourSSID"\n#define WIFI_PASS "YourPassword"\n#define AP_PASSWORD "%s"\n' "$AP_PASSWORD" > include/secrets.h
+
+      - name: Build QD35 firmware
+        run: pio run -e QD35_PRAYER
+
+      - name: Prepare release files
+        run: |
+          cp .pio/build/QD35_PRAYER/firmware.bin firmware-QD35.bin
+          sha256sum firmware-QD35.bin | cut -d ' ' -f1 > firmware-QD35.sha256
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            firmware-QD35.bin
+            firmware-QD35.sha256

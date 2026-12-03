@@ -3,6 +3,13 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <WebServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <mbedtls/sha256.h>
+#include <memory>
 #include <esp_display_panel.hpp>
 #include <lvgl.h>
 #include <src/misc/lv_txt_ap.h>
@@ -62,6 +69,21 @@ static lv_obj_t *developer_screen;
 static lv_obj_t *card_screen, *card_info, *display_screen;
 static String card_files;
 static String selected_adhan[2];
+static int8_t prayer_offset[P_COUNT];
+static uint8_t adhan_mask = 0x3F;
+static bool quiet_on;
+static uint8_t quiet_from = 23, quiet_to = 5;
+static lv_obj_t *volume_slider, *mic_slider;
+static WebServer web_server(80);
+static bool web_running, web_routes_set;
+
+static void apply_offsets(uint16_t times[P_COUNT]) {
+    for (int i = 0; i < P_COUNT; ++i) times[i] = constrain(int(times[i]) + prayer_offset[i], 0, 1439);
+}
+static bool quiet_at(int hour) {
+    if (!quiet_on) return false;
+    return quiet_from > quiet_to ? (hour >= quiet_from || hour < quiet_to) : (hour >= quiet_from && hour < quiet_to);
+}
 static lv_obj_t *adhan_dropdowns[2];
 static lv_obj_t *microphone_screen, *sensitivity_caption, *sound_level_bar;
 static uint8_t sound_sensitivity = 60;
@@ -170,6 +192,7 @@ static void select_city(lv_event_t *event) {
 }
 static void show_network(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(network); }
 static void show_display(lv_event_t *) { settings_opened_ms = millis(); lv_scr_load(display_screen); }
+static void open_web(lv_event_t *) { network_web_request(); }
 static void show_developer(lv_event_t *) {
     settings_opened_ms = millis();
     lv_scr_load(developer_screen);
@@ -400,6 +423,7 @@ static void create_ui() {
     button(network, "تغيير الشبكة", 165, 270, 140, reconfigure);
     button(network, "العودة للساعة", 15, 325, 140, show_home);
     button(network, "المبرمج", 165, 325, 140, show_developer);
+    button(network, "صفحة الويب", 30, 370, 260, open_web);
     lv_obj_add_flag(network, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(network, LV_DIR_VER);
 
@@ -410,7 +434,7 @@ static void create_ui() {
     label(display_screen, "الشاشة والصوت", 10, 8, 300, &font_arabic_28, 0x000000);
     volume_caption = label(display_screen, "", 15, 70, 290, &font_arabic_22_bold, 0x000000);
     lv_label_set_text_fmt(volume_caption, "مستوى الصوت %u%%", unsigned(constrain(prefs.getUChar("volume", 15), 1, 25)));
-    auto slider = lv_slider_create(display_screen);
+    auto slider = volume_slider = lv_slider_create(display_screen);
     lv_obj_set_pos(slider, 35, 111);
     style_slider(slider);
     lv_slider_set_range(slider, 1, 25);
@@ -513,7 +537,7 @@ static void create_ui() {
     label(microphone_screen, "زيادة الحساسية تلتقط الأصوات الهادئة", 15, 83, 290, &font_arabic_22_bold, 0x000000);
     sensitivity_caption = label(microphone_screen, "", 15, 155, 290, &font_arabic_22_bold, 0x000000);
     lv_label_set_text_fmt(sensitivity_caption, "حساسية الصوت %u%%", unsigned(sound_sensitivity));
-    auto sensitivity_slider = lv_slider_create(microphone_screen);
+    auto sensitivity_slider = mic_slider = lv_slider_create(microphone_screen);
     lv_obj_set_pos(sensitivity_slider, 35, 210);
     style_slider(sensitivity_slider);
     lv_slider_set_range(sensitivity_slider, 0, 100);
@@ -550,6 +574,7 @@ static void manage_display() {
             date.tm_mday += day - 1;
             mktime(&date);
             prayer_day_times(c_cities[city].table, date.tm_mon+1, date.tm_mday, times[day]);
+            apply_offsets(times[day]);
         }
         prayer_window = prayer_window_active(tm_seconds_of_day(&local), times, before_minutes, after_minutes);
     }
@@ -600,6 +625,7 @@ static void update_ui() {
     lv_label_set_text(date_label, buffer);
     uint16_t today[6];
     prayer_day_times(c_cities[city].table, now.tm_mon + 1, now.tm_mday, today);
+    apply_offsets(today);
     int next = -1;
     long seconds = tm_seconds_of_day(&now), remaining = 0;
     for (int i = 0; i < 6; ++i) {
@@ -612,7 +638,7 @@ static void update_ui() {
         ++tomorrow.tm_mday;
         mktime(&tomorrow);
         next = P_FAJR;
-        remaining = 86400L - seconds + prayer_minute(c_cities[city].table, tomorrow.tm_mon+1, tomorrow.tm_mday, P_FAJR)*60L;
+        remaining = 86400L - seconds + (prayer_minute(c_cities[city].table, tomorrow.tm_mon+1, tomorrow.tm_mday, P_FAJR) + prayer_offset[P_FAJR])*60L;
     }
     if (prayer_audio_playing()) {
         lv_obj_add_flag(countdown_time, LV_OBJ_FLAG_HIDDEN);
@@ -647,6 +673,7 @@ static void schedule_adhan() {
         localtime_r(&current, &now);
         uint16_t times[6];
         prayer_day_times(c_cities[city].table, now.tm_mon+1, now.tm_mday, times);
+        apply_offsets(times);
         struct tm midnight = now;
         midnight.tm_hour = midnight.tm_min = midnight.tm_sec = 0;
         time_t start = mktime(&midnight);
@@ -657,12 +684,361 @@ static void schedule_adhan() {
             if (previous_time < due && current >= due && event != last_event) {
                 last_event = event;
                 prefs.putUInt("last_adhan", event);
-                if (!muted) prayer_audio_play_file(selected_adhan[i == P_FAJR ? 0 : 1].c_str(), false);
+                const bool enabled = adhan_mask >> i & 1;
+                if (!muted && enabled && !quiet_at(now.tm_hour)) prayer_audio_play_file(selected_adhan[i == P_FAJR ? 0 : 1].c_str(), false);
                 log_i("ADHAN_EVENT prayer=%d muted=%d", i, muted);
             }
         }
     }
     previous_time = current;
+}
+
+static String ota_get(const String &url) {
+    auto secure = std::make_unique<WiFiClientSecure>();
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setUserAgent("PrayerClock");
+    String body;
+    if (http.begin(*secure, url) && http.GET() == 200) body = http.getString();
+    http.end();
+    return body;
+}
+
+static String ota_asset_url(const String &json, const char *name) {
+    const int at = json.indexOf(String("\"name\":\"") + name + "\"");
+    if (at < 0) return "";
+    const String key = "\"browser_download_url\":\"";
+    const int start = json.indexOf(key, at);
+    if (start < 0) return "";
+    const int from = start + key.length();
+    return json.substring(from, json.indexOf('"', from));
+}
+
+static String ota_update_now() {
+    if (!wm_connected()) return "الشبكة غير متصلة";
+    if (prayer_audio_playing()) return "الأذان يعمل الآن، حاول بعد قليل";
+
+    const String json = ota_get(OTA_RELEASE_API);
+    if (json.isEmpty()) return "تعذر الاتصال بـ GitHub";
+    const int tag_at = json.indexOf("\"tag_name\":\"");
+    if (tag_at < 0) return "تعذر قراءة رقم الإصدار";
+    const int tag_from = tag_at + 12;
+    const String tag = json.substring(tag_from, json.indexOf('"', tag_from));
+    if (tag == FW_VERSION) return "البرنامج محدّث، الإصدار " + tag;
+
+    const String bin_url = ota_asset_url(json, OTA_ASSET_NAME);
+    const String sha_url = ota_asset_url(json, OTA_SHA_NAME);
+    if (bin_url.isEmpty() || sha_url.isEmpty()) return "الإصدار " + tag + " لا يحتوي ملف التحديث";
+
+    String expected = ota_get(sha_url);
+    expected.trim();
+    expected.toLowerCase();
+    expected = expected.substring(0, 64);
+    if (expected.length() != 64) return "ملف البصمة غير صالح";
+
+    auto secure = std::make_unique<WiFiClientSecure>();
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setUserAgent("PrayerClock");
+    if (!http.begin(*secure, bin_url) || http.GET() != 200) {
+        http.end();
+        return "تعذر تنزيل ملف التحديث";
+    }
+    const int size = http.getSize();
+    if (size <= 0 || !Update.begin(size)) {
+        http.end();
+        return "مساحة التحديث غير كافية أو الحجم غير معروف";
+    }
+
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    WiFiClient *stream = http.getStreamPtr();
+    uint8_t buf[1024];
+    int remaining = size;
+    bool ok = true;
+    uint32_t last_data = millis();
+    while (remaining > 0 && ok) {
+        const int avail = stream->available();
+        if (avail <= 0) {
+            if (!http.connected() || millis() - last_data > 15000) break;
+            delay(1);
+            continue;
+        }
+        last_data = millis();
+        const int n = stream->readBytes(buf, min(avail, int(sizeof(buf))));
+        mbedtls_sha256_update(&ctx, buf, n);
+        if (Update.write(buf, n) != size_t(n)) ok = false;
+        remaining -= n;
+    }
+
+    uint8_t digest[32];
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    http.end();
+
+    char hex[65];
+    for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (!ok || remaining > 0 || expected != hex) {
+        Update.abort();
+        log_w("OTA verification failed remaining=%d", remaining);
+        return "فشل التحقق من ملف التحديث، لم يتغير البرنامج";
+    }
+    if (!Update.end(true)) return "فشل حفظ التحديث";
+    log_i("OTA installed tag=%s", tag.c_str());
+    return "تم التحديث إلى " + tag + "، جارٍ إعادة التشغيل";
+}
+
+static bool web_authorized() {
+    if (web_server.authenticate("admin", wm_ap_password())) return true;
+    web_server.requestAuthentication(BASIC_AUTH, "PrayerClock");
+    return false;
+}
+
+static String web_time(uint16_t minute) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%02u:%02u", unsigned(minute / 60), unsigned(minute % 60));
+    return buf;
+}
+
+static String web_file_options(const std::vector<String> &files, const String &selected) {
+    String out = String("<option value='0'") + (selected.isEmpty() ? " selected" : "") + ">الأذان المدمج</option>";
+    for (size_t i = 0; i < files.size(); ++i) {
+        out += "<option value='" + String(i + 1) + "'" + (files[i] == selected ? " selected" : "") + ">" +
+               files[i].substring(files[i].lastIndexOf('/') + 1) + "</option>";
+    }
+    return out;
+}
+
+static String web_hour_options(int selected) {
+    String out;
+    for (int h = 0; h < 24; ++h) {
+        char label[4];
+        snprintf(label, sizeof(label), "%02d", h);
+        out += "<option value='" + String(h) + "'" + (h == selected ? " selected" : "") + ">" + label + "</option>";
+    }
+    return out;
+}
+
+static void web_redirect_home() {
+    web_server.sendHeader("Location", "/");
+    web_server.send(303, "text/plain", "");
+}
+
+static void web_handle_root() {
+    if (!web_authorized()) return;
+    struct tm now;
+    tm_get_local(&now);
+    uint16_t today[P_COUNT];
+    prayer_day_times(c_cities[city].table, now.tm_mon + 1, now.tm_mday, today);
+    apply_offsets(today);
+    const int seconds = tm_seconds_of_day(&now);
+    int next = P_FAJR;
+    for (int i = 0; i < P_COUNT; ++i) {
+        if (i != P_SUNRISE && today[i] * 60 > seconds) {
+            next = i;
+            break;
+        }
+    }
+    char clock[12];
+    snprintf(clock, sizeof(clock), "%02d:%02d:%02d", now.tm_hour, now.tm_min, now.tm_sec);
+
+    const int volume = constrain(prefs.getUChar("volume", 15), 1, 25);
+    String p = "<!DOCTYPE html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
+               "<meta name='viewport' content='width=device-width,initial-scale=1'><title>ساعة الصلاة</title><style>"
+               "body{font-family:Tahoma,Arial,sans-serif;background:#0B1026;color:#fff;margin:0;padding:12px}"
+               ".card{background:#141E3F;border-radius:12px;padding:14px;margin:12px auto;max-width:560px}"
+               "details{background:#141E3F;border-radius:12px;padding:10px 14px;margin:12px auto;max-width:560px}"
+               "summary{color:#E8C766;font-size:18px;font-weight:bold;cursor:pointer;padding:4px 0}"
+               "h2{color:#E8C766;font-size:18px;margin:4px 0 10px}label{display:block;color:#93A5D4;margin:8px 0 2px}"
+               "input,select{width:100%;padding:8px;border-radius:6px;border:0;box-sizing:border-box}"
+               ".grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}"
+               "input[type=range]{padding:0;background:transparent}"
+               "output{color:#E8C766;font-weight:bold}"
+               "button{width:100%;padding:12px;margin:14px auto;display:block;max-width:560px;background:#2E9E5B;color:#fff;border:0;border-radius:8px;font-size:17px}"
+               "a{color:#E8C766}</style></head><body>";
+    p += "<div class='card'><h2>الحالة</h2>";
+    p += "<div>الوقت: <b>" + String(clock) + "</b></div>";
+    p += tm_is_synced() ? "<div>الوقت متزامن</div>" : "<div>الوقت غير متزامن</div>";
+    p += "<div>الصلاة القادمة: <b>" + String(names[next]) + "</b> الساعة " + web_time(today[next]) + "</div>";
+    p += "<div>عنوان الجهاز: " + WiFi.localIP().toString() + "</div>";
+    p += String("<div>الإصدار: ") + FW_VERSION + "</div>";
+    p += "<div><a href='/update'>التحقق من تحديث البرنامج وتثبيته</a></div></div>";
+
+    p += "<form method='post' action='/save'>";
+
+    p += "<details open><summary>الصوت والميكروفون</summary>";
+    p += "<label>مستوى الصوت: <output id='vol_out'>" + String(volume) + "</output>%</label>";
+    p += "<input type='range' name='vol' min='1' max='25' value='" + String(volume) +
+         "' oninput=\"vol_out.value=this.value\">";
+    p += "<label>حساسية الميكروفون: <output id='sens_out'>" + String(sound_sensitivity) + "</output>%</label>";
+    p += "<input type='range' name='sens' min='0' max='100' value='" + String(sound_sensitivity) +
+         "' oninput=\"sens_out.value=this.value\">";
+    p += String("<div>الميكروفون: ") + (prayer_microphone_ready() ? "يعمل" : "غير متوفر") + "</div>";
+    p += "<label><input type='checkbox' name='quiet'" + String(quiet_on ? " checked" : "") +
+         " style='width:auto'> ساعات الصمت (لا يُشغَّل الأذان الصوتي)</label>";
+    p += "<div class='grid'><div><label>من الساعة</label><select name='qfrom'>" + web_hour_options(quiet_from) +
+         "</select></div><div><label>إلى الساعة</label><select name='qto'>" + web_hour_options(quiet_to) +
+         "</select></div></div>";
+    p += "<a href='/test?cmd=stop'>إيقاف الصوت الآن</a>";
+    p += "</details>";
+
+    p += "<details open><summary>الأذان</summary>";
+    const int prayers[] = {P_FAJR, P_DHUHR, P_ASR, P_MAGHRIB, P_ISHA};
+    for (int i : prayers) {
+        p += "<label><input type='checkbox' name='on" + String(i) + "'" + (adhan_mask >> i & 1 ? " checked" : "") +
+             " style='width:auto'> " + String(names[i]) + "</label>";
+    }
+    const auto &files = adhan_card_files();
+    p += "<label>أذان الفجر</label><select name='fajr'>" + web_file_options(files, selected_adhan[0]) + "</select>";
+    p += "<label>بقية الصلوات</label><select name='azan'>" + web_file_options(files, selected_adhan[1]) + "</select>";
+    p += "<div class='grid'><a href='/test?cmd=fajr'>تشغيل أذان الفجر</a><a href='/test?cmd=azan'>تشغيل الأذان</a></div>";
+    p += "</details>";
+
+    p += "<details><summary>المواقيت</summary>";
+    p += "<label>المدينة</label><select name='city'>";
+    for (int i = 0; i < PRAYER_CITY_COUNT; ++i) {
+        p += "<option value='" + String(i) + "'" + (i == city ? " selected" : "") + ">" + String(c_cities[i].nameAr) + "</option>";
+    }
+    p += "</select><div class='grid'>";
+    for (int i = 0; i < P_COUNT; ++i) {
+        p += "<div><label>" + String(names[i]) + " (دقائق)</label><input type='number' name='off" + String(i) +
+             "' min='-60' max='60' value='" + String(prayer_offset[i]) + "'></div>";
+    }
+    p += "</div><br><a href='/month'>عرض جدول الشهر</a></details>";
+
+    p += "<button type='submit'>حفظ الإعدادات</button></form>";
+    web_server.send(200, "text/html; charset=utf-8", p);
+}
+
+static void web_handle_save() {
+    if (!web_authorized()) return;
+    const int new_city = web_server.arg("city").toInt();
+    if (new_city >= 0 && new_city < PRAYER_CITY_COUNT && new_city != city) {
+        city = new_city;
+        prefs.putUChar("city", city);
+        previous_time = 0;
+        lvgl_port_lock(-1);
+        lv_dropdown_set_selected(city_dropdown, city);
+        lvgl_port_unlock();
+    }
+    for (int i = 0; i < P_COUNT; ++i) {
+        prayer_offset[i] = constrain(web_server.arg("off" + String(i)).toInt(), -60, 60);
+        prefs.putChar(("off" + String(i)).c_str(), prayer_offset[i]);
+    }
+    uint8_t mask = 0;
+    const int prayers[] = {P_FAJR, P_DHUHR, P_ASR, P_MAGHRIB, P_ISHA};
+    for (int i : prayers) {
+        if (web_server.hasArg("on" + String(i))) mask |= 1 << i;
+    }
+    adhan_mask = mask;
+    prefs.putUChar("adhan_mask", adhan_mask);
+
+    const auto &files = adhan_card_files();
+    const int fajr = web_server.arg("fajr").toInt();
+    const int azan = web_server.arg("azan").toInt();
+    selected_adhan[0] = "";
+    selected_adhan[1] = "";
+    if (fajr > 0 && fajr <= int(files.size())) selected_adhan[0] = files[fajr - 1];
+    if (azan > 0 && azan <= int(files.size())) selected_adhan[1] = files[azan - 1];
+    prefs.putString("fajr_file", selected_adhan[0]);
+    prefs.putString("adhan_file", selected_adhan[1]);
+
+    const int vol = constrain(web_server.arg("vol").toInt(), 1, 25);
+    prayer_audio_volume(vol);
+    prefs.putUChar("volume", vol);
+    lvgl_port_lock(-1);
+    if (volume_slider) lv_slider_set_value(volume_slider, vol, LV_ANIM_OFF);
+    lv_label_set_text_fmt(volume_caption, "مستوى الصوت %u%%", unsigned(vol));
+    sound_sensitivity = constrain(web_server.arg("sens").toInt(), 0, 100);
+    prayer_microphone_sensitivity(sound_sensitivity);
+    prefs.putUChar("sound_sens", sound_sensitivity);
+    if (mic_slider) lv_slider_set_value(mic_slider, sound_sensitivity, LV_ANIM_OFF);
+    lv_label_set_text_fmt(sensitivity_caption, "حساسية الصوت %u%%", unsigned(sound_sensitivity));
+    lvgl_port_unlock();
+
+    quiet_on = web_server.hasArg("quiet");
+    quiet_from = constrain(web_server.arg("qfrom").toInt(), 0, 23);
+    quiet_to = constrain(web_server.arg("qto").toInt(), 0, 23);
+    prefs.putBool("quiet_on", quiet_on);
+    prefs.putUChar("quiet_from", quiet_from);
+    prefs.putUChar("quiet_to", quiet_to);
+    log_i("WEB_SETTINGS_SAVED city=%d mask=%u", city, unsigned(adhan_mask));
+    web_redirect_home();
+}
+
+static int days_in_month(int year, int month) {
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) return 29;
+    return days[month - 1];
+}
+
+static void web_handle_month() {
+    if (!web_authorized()) return;
+    struct tm now;
+    tm_get_local(&now);
+    const int month = now.tm_mon + 1, year = now.tm_year + 1900;
+    String p = "<!DOCTYPE html><html lang='ar' dir='rtl'><head><meta charset='utf-8'><title>جدول الشهر</title><style>"
+               "body{font-family:Tahoma,Arial,sans-serif;background:#0B1026;color:#fff;padding:10px}"
+               "table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:4px;border-bottom:1px solid #22305C;text-align:center}"
+               "th{color:#E8C766}a{color:#E8C766}</style></head><body>";
+    p += "<a href='/'>رجوع</a><h2>" + String(year) + "/" + String(month) + "</h2><table><tr><th>اليوم</th>";
+    for (int i = 0; i < P_COUNT; ++i) p += "<th>" + String(names[i]) + "</th>";
+    p += "</tr>";
+    for (int d = 1; d <= days_in_month(year, month); ++d) {
+        uint16_t t[P_COUNT];
+        prayer_day_times(c_cities[city].table, month, d, t);
+        apply_offsets(t);
+        p += "<tr><td>" + String(d) + "</td>";
+        for (int i = 0; i < P_COUNT; ++i) p += "<td>" + web_time(t[i]) + "</td>";
+        p += "</tr>";
+    }
+    p += "</table></body></html>";
+    web_server.send(200, "text/html; charset=utf-8", p);
+}
+
+static void web_handle_update() {
+    if (!web_authorized()) return;
+    const String result = ota_update_now();
+    const String page = "<!DOCTYPE html><html lang='ar' dir='rtl'><head><meta charset='utf-8'><style>"
+                        "body{font-family:Tahoma,Arial,sans-serif;background:#0B1026;color:#fff;padding:20px}a{color:#E8C766}"
+                        "</style></head><body><h2>" + result + "</h2><a href='/'>رجوع</a></body></html>";
+    web_server.send(200, "text/html; charset=utf-8", page);
+    if (result.startsWith("تم التحديث")) {
+        delay(1000);
+        ESP.restart();
+    }
+}
+
+static void web_handle_test() {
+    if (!web_authorized()) return;
+    const String cmd = web_server.arg("cmd");
+    if (cmd == "fajr") prayer_audio_play_file(selected_adhan[0].c_str(), true);
+    else if (cmd == "azan") prayer_audio_play_file(selected_adhan[1].c_str(), true);
+    else if (cmd == "stop") prayer_audio_stop();
+    web_redirect_home();
+}
+
+static void web_tick() {
+    if (wm_connected()) {
+        if (!web_routes_set) {
+            web_server.on("/", HTTP_GET, web_handle_root);
+            web_server.on("/save", HTTP_POST, web_handle_save);
+            web_server.on("/month", HTTP_GET, web_handle_month);
+            web_server.on("/test", HTTP_GET, web_handle_test);
+            web_server.on("/update", HTTP_GET, web_handle_update);
+            web_routes_set = true;
+        }
+        if (!web_running) {
+            web_server.begin();
+            web_running = true;
+            log_i("WEB_PANEL started ip=%s", WiFi.localIP().toString().c_str());
+        }
+        web_server.handleClient();
+    } else if (web_running) {
+        web_server.stop();
+        web_running = false;
+    }
 }
 
 void setup() {
@@ -685,6 +1061,11 @@ void setup() {
     after_minutes = constrain(prefs.getUShort("wake_after", 20), 0, 120);
     idle_off_seconds = constrain(prefs.getUShort("idle_off", 60), 0, 300);
     always_on = prefs.getBool("always_on", false);
+    for (int i = 0; i < P_COUNT; ++i) prayer_offset[i] = prefs.getChar(("off" + String(i)).c_str(), 0);
+    adhan_mask = prefs.getUChar("adhan_mask", 0x3F);
+    quiet_on = prefs.getBool("quiet_on", false);
+    quiet_from = constrain(prefs.getUChar("quiet_from", 23), 0, 23);
+    quiet_to = constrain(prefs.getUChar("quiet_to", 5), 0, 23);
     board = new esp_panel::board::Board();
     board->init();
     if (!board->begin()) { log_e("Display initialization failed"); return; }
@@ -730,6 +1111,11 @@ void setup() {
 
 void loop() {
     if (!ui_ready) { delay(1000); return; }
+    static bool ota_marked;
+    if (!ota_marked && millis() - startup_ms >= 60000) {
+        ota_marked = true;
+        esp_ota_mark_app_valid_cancel_rollback();
+    }
     static bool startup_reported;
     if (!startup_reported && millis() - startup_ms >= 5000) {
         startup_reported = true;
@@ -737,6 +1123,7 @@ void loop() {
         log_i("ADHAN_CARD_RESULT %s", card_files.c_str());
     }
     network_sync_tick();
+    web_tick();
     static bool time_reported;
     if (!time_reported && tm_is_synced()) {
         time_reported = true;

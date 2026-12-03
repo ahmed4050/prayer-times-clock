@@ -5,6 +5,7 @@ namespace power_policy {
 constexpr uint32_t sync_interval_ms = 24UL * 60 * 60 * 1000;
 constexpr uint32_t sync_timeout_ms = 60UL * 1000;
 constexpr uint32_t setup_timeout_ms = 3UL * 60 * 1000;
+constexpr uint32_t web_window_ms = 10UL * 60 * 1000;
 constexpr bool elapsed(uint32_t now, uint32_t since, uint32_t duration) {
     return uint32_t(now - since) >= duration;
 }
