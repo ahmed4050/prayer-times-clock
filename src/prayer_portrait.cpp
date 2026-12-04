@@ -73,7 +73,7 @@ static int8_t prayer_offset[P_COUNT];
 static uint8_t adhan_mask = 0x3F;
 static bool quiet_on;
 static uint8_t quiet_from = 23, quiet_to = 5;
-static lv_obj_t *volume_slider, *mic_slider, *update_label;
+static lv_obj_t *volume_slider, *mic_slider, *update_label, *adhan_overlay, *overlay_title, *overlay_time;
 static String latest_tag;
 static String update_text();
 static WebServer web_server(80);
@@ -403,6 +403,20 @@ static void create_ui() {
         times_label[i] = label(rows[i], "--:--", 8, 1, 145, &lv_font_montserrat_24, 0xFFFFFF);
         lv_obj_set_style_base_dir(times_label[i], LV_BASE_DIR_LTR, 0);
     }
+    adhan_overlay = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(adhan_overlay, 320, 480);
+    lv_obj_set_pos(adhan_overlay, 0, 0);
+    lv_obj_set_style_bg_color(adhan_overlay, lv_color_hex(0x0B3D91), 0);
+    lv_obj_set_style_bg_opa(adhan_overlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(adhan_overlay, 0, 0);
+    lv_obj_set_style_radius(adhan_overlay, 0, 0);
+    lv_obj_set_style_pad_all(adhan_overlay, 0, 0);
+    lv_obj_clear_flag(adhan_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(adhan_overlay, LV_OBJ_FLAG_HIDDEN);
+    overlay_title = label(adhan_overlay, "", 10, 150, 300, &font_arabic_28, 0xFFFFFF);
+    overlay_time = label(adhan_overlay, "", 10, 220, 300, &lv_font_montserrat_48, 0xFFFFFF);
+    lv_obj_set_style_base_dir(overlay_time, LV_BASE_DIR_LTR, 0);
+
     auto mute_button = home_buttons[0] = button(home, muted ? "صامت" : "الصوت", 12, 429, 92, toggle_mute);
     mute_label = lv_obj_get_child(mute_button, 0);
     home_buttons[1] = button(home, "تجربة", 114, 429, 92, preview_audio);
@@ -650,16 +664,32 @@ static void update_ui() {
         lv_obj_set_width(countdown_label, 280);
         lv_obj_center(countdown_label);
         lv_label_set_text(countdown_label, "الأذان يعمل - تجربة للإيقاف");
+        lv_obj_add_flag(adhan_overlay, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_set_width(countdown_label, 170);
         lv_obj_align(countdown_label, LV_ALIGN_CENTER, 42, 0);
         lv_obj_clear_flag(countdown_time, LV_OBJ_FLAG_HIDDEN);
         snprintf(buffer, sizeof(buffer), "أذان %s بعد", names[next]);
         if (strcmp(lv_label_get_text(countdown_label), buffer) != 0) lv_label_set_text(countdown_label, buffer);
-        // Round up so 00:01 remains visible during the last partial minute.
-        const long minutes = (remaining + 59) / 60;
-        snprintf(buffer, sizeof(buffer), "%02ld:%02ld", minutes / 60, minutes % 60);
+        // In the last minute before adhan, show seconds and highlight the banner.
+        const bool final_minute = next != P_SUNRISE && remaining <= ADHAN_COUNTDOWN_SECS;
+        if (final_minute) {
+            snprintf(buffer, sizeof(buffer), "00:%02ld", remaining);
+        } else {
+            // Round up so 00:01 remains visible during the last partial minute.
+            const long minutes = (remaining + 59) / 60;
+            snprintf(buffer, sizeof(buffer), "%02ld:%02ld", minutes / 60, minutes % 60);
+        }
         if (strcmp(lv_label_get_text(countdown_time), buffer) != 0) lv_label_set_text(countdown_time, buffer);
+        if (final_minute) {
+            char title[64];
+            snprintf(title, sizeof(title), "أذان %s بعد", names[next]);
+            lv_label_set_text(overlay_title, title);
+            lv_label_set_text(overlay_time, buffer);
+            lv_obj_clear_flag(adhan_overlay, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(adhan_overlay, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     for (int i = 0; i < 6; ++i) {
         bool selected = i == next;
