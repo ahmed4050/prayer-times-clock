@@ -1,7 +1,7 @@
 #pragma once
 
 /* رقم الإصدار يُحدَّث تلقائياً من اسم الوسم (tag) عند النشر، انظر .github/workflows/release.yml */
-#define FW_VERSION "v1.0.0"
+#define FW_VERSION "v1.0.2"
 
 /* مصدر التحديثات: إصدارات GitHub العامة للمستودع */
 #define OTA_RELEASE_API "https://api.github.com/repos/ahmed4050/prayer-times-clock/releases/latest"

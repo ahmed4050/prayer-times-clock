@@ -10,6 +10,7 @@
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
 #include <memory>
+#include "ota_roots.h"
 #include <esp_display_panel.hpp>
 #include <lvgl.h>
 #include <src/misc/lv_txt_ap.h>
@@ -730,7 +731,7 @@ static void schedule_adhan() {
 
 static String ota_get(const String &url, int *status = nullptr) {
     auto secure = std::make_unique<WiFiClientSecure>();
-    secure->setInsecure();
+    secure->setCACert(OTA_CA_CERTS);
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("PrayerClock");
@@ -763,7 +764,11 @@ static String ota_update_now() {
     const String json = ota_get(OTA_RELEASE_API, &status);
     if (json.isEmpty()) {
         if (status == 404) return "لا يوجد إصدار منشور على GitHub بعد";
-        return "تعذر الاتصال بـ GitHub (رمز " + String(status) + ")";
+        IPAddress github_ip;
+        const bool dns_ok = WiFi.hostByName("api.github.com", github_ip) == 1;
+        const size_t largest_kb = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024;
+        return "تعذر الاتصال بـ GitHub (رمز " + String(status) + ", DNS " + (dns_ok ? "ok" : "فشل") +
+               ", RAM " + String(largest_kb) + "KB)";
     }
     const int tag_at = json.indexOf("\"tag_name\":\"");
     if (tag_at < 0) return "تعذر قراءة رقم الإصدار";
@@ -782,7 +787,7 @@ static String ota_update_now() {
     if (expected.length() != 64) return "ملف البصمة غير صالح";
 
     auto secure = std::make_unique<WiFiClientSecure>();
-    secure->setInsecure();
+    secure->setCACert(OTA_CA_CERTS);
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("PrayerClock");
