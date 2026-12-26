@@ -3,6 +3,14 @@
 
 namespace power_policy {
 constexpr uint32_t sync_interval_ms = 24UL * 60 * 60 * 1000;
+// After a failed attempt retry after 1, 5, then every 15 minutes while the clock is
+// unset; hourly once the clock is valid. Without a saved network wait the full interval.
+constexpr uint32_t next_sync_ms(unsigned failures, bool clock_valid, bool has_network) {
+    if (!failures || !has_network) return sync_interval_ms;
+    if (failures == 1) return 60UL * 1000;
+    if (failures == 2) return 5UL * 60 * 1000;
+    return clock_valid ? 60UL * 60 * 1000 : 15UL * 60 * 1000;
+}
 constexpr uint32_t sync_timeout_ms = 60UL * 1000;
 constexpr uint32_t setup_timeout_ms = 3UL * 60 * 1000;
 constexpr uint32_t web_window_ms = 10UL * 60 * 1000;

@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 #define PRAYER_DAY_COUNT 366
-#define PRAYER_CITY_COUNT 31
+#define PRAYER_CITY_COUNT 32
 
 typedef struct { const char *nameAr; const uint16_t (*table)[6]; } city_reg_t;
 

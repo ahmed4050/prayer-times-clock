@@ -1,4 +1,10 @@
 #include "../src/power_policy.h"
+static_assert(power_policy::next_sync_ms(0, true, true) == power_policy::sync_interval_ms);
+static_assert(power_policy::next_sync_ms(1, false, true) == 60000);
+static_assert(power_policy::next_sync_ms(2, false, true) == 300000);
+static_assert(power_policy::next_sync_ms(3, false, true) == 900000);
+static_assert(power_policy::next_sync_ms(3, true, true) == 3600000);
+static_assert(power_policy::next_sync_ms(3, false, false) == power_policy::sync_interval_ms);
 #include "../src/qd35_audio/sound_energy.h"
 using namespace power_policy;
 static_assert(!elapsed(sync_interval_ms - 1, 0, sync_interval_ms), "no hourly/daily early wake");

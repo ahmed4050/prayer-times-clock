@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the offline Oman tables from Tawkit's OM directory."""
+"""Build the offline tables from Tawkit's OM directory and Dubai from its AE directory."""
 from argparse import ArgumentParser
 from calendar import monthrange
 from collections import deque
@@ -30,9 +30,25 @@ TEXT_FIXES = {
     ("alkhabora", (4, 4)): ("18:3419:45", "18:34|19:45"),
     ("wadi-hibi", (4, 29)): ("05:41`|", "05:41|"),
 }
+# Impossible source value (07:52) on this date; its neighbours are 12:30 and 12:29.
+VALUE_FIXES = {("salala", (4, 13)): (2, 7 * 60 + 52, 12 * 60 + 30)}
+
+# Tawkit's Dubai file has no entries for 26-30 June. These come from the June 2026
+# table at https://www.propertyfinder.ae/blog/prayer-time-dubai, whose neighbouring
+# days agree with Tawkit to within one minute.
+DUBAI_FILE = "wtimes-ae.db__dubai.js"
+MISSING_ROWS = {
+    ("dubai", (6, 26)): "04:01|05:27|12:25|15:45|19:16|20:43",
+    ("dubai", (6, 27)): "04:01|05:28|12:25|15:45|19:16|20:43",
+    ("dubai", (6, 28)): "04:01|05:28|12:25|15:46|19:16|20:43",
+    ("dubai", (6, 29)): "04:02|05:28|12:25|15:46|19:16|20:43",
+    ("dubai", (6, 30)): "04:02|05:28|12:25|15:46|19:16|20:43",
+}
 
 def parse_city(directory, key):
-    path = directory / f"wtimes-om.{FILE_ALIASES.get(key, key)}.js"
+    return parse_file(directory / f"wtimes-om.{FILE_ALIASES.get(key, key)}.js", key)
+
+def parse_file(path, key):
     rows = {}
     previous = None
     for month, day, raw in ROW.findall(path.read_text(encoding="utf-8-sig")):
@@ -50,12 +66,19 @@ def parse_city(directory, key):
         if any(h >= 24 or m >= 60 for h, m in hhmm):
             raise ValueError(f"invalid time on {date}: {raw}")
         values = tuple(h * 60 + m for h, m in hhmm)
+        if (key, date) in VALUE_FIXES:
+            prayer, wrong, right = VALUE_FIXES[key, date]
+            if values[prayer] == wrong:
+                values = values[:prayer] + (right,) + values[prayer + 1:]
         if any(a >= b for a, b in zip(values, values[1:])):
             raise ValueError(f"times out of order on {date}: {raw}")
         rows[date] = values
         previous = date
     if (2, 28) in rows:
         rows.setdefault((2, 29), rows[(2, 28)])
+    for (city, date), raw in MISSING_ROWS.items():
+        if city == key and date not in rows:
+            rows[date] = tuple(int(v[:2]) * 60 + int(v[3:]) for v in raw.split("|"))
     missing = set(DATES) - rows.keys()
     if missing:
         raise ValueError(f"missing dates: {sorted(missing)}")
@@ -84,7 +107,7 @@ def literal(value):
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("om_directory", type=Path)
+    parser.add_argument("om_directory", type=Path, help="Tawkit data/OM; data/AE must be beside it")
     args = parser.parse_args()
     directory = args.om_directory
     index = dict(CITY.findall((directory / "om.js").read_text(encoding="utf-8-sig")))
@@ -129,6 +152,13 @@ def main():
 
     # Keep the first eight indices stable for devices with a saved city.
     keys = [*BASE, *(key for key in index if key in tables and key not in BASE)]
+    # Dubai goes last so that saved city indices do not move.
+    tables["dubai"] = parse_file(directory.parent / "AE" / DUBAI_FILE, "dubai")
+    names["dubai"] = "دبي"
+    jumps = find_jumps(tables["dubai"])
+    if jumps:
+        raise ValueError(f"dubai: sudden jumps on {jumps}")
+    keys.append("dubai")
     assert len(keys) <= 255
     header = [
         "/* بيانات مواقيت الصلاة مولّدة آلياً - لا تعدّل يدوياً */",
@@ -160,7 +190,7 @@ def main():
                    "const uint16_t month_cum[13] = {" + ",".join(map(str, MONTH_CUM)) + "};", ""])
     (REPO / "src/prayer_data.h").write_text("\n".join(header), encoding="utf-8", newline="\n")
     (REPO / "src/prayer_data.c").write_text("\n".join(source), encoding="utf-8", newline="\n")
-    print(f"{len(BASE)} existing, {len(keys) - len(BASE)} added, {approximate} similar, {rejected} rejected")
+    print(f"{len(BASE)} existing, {len(keys) - len(BASE)} added (with Dubai), {approximate} similar, {rejected} rejected")
 
 if __name__ == "__main__":
     main()

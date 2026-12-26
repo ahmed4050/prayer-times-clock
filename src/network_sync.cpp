@@ -14,6 +14,8 @@ static std::atomic<bool> fresh_response{false};
 static std::atomic<NetworkSyncStatus> status{NetworkSyncStatus::connecting};
 static bool active, ntp_started, allow_setup;
 static uint32_t started_ms, idle_since_ms, setup_started_ms;
+static uint32_t next_sync_ms = power_policy::sync_interval_ms;
+static unsigned failures;
 static WmState previous_state = WM_STATE_OFF;
 
 static void received_time(struct timeval *) { fresh_response = true; }
@@ -30,17 +32,23 @@ static bool web_window_open() {
     return web_until_ms && uint32_t(web_until_ms - millis()) < power_policy::web_window_ms;
 }
 
+uint32_t network_web_seconds_left() {
+    return web_window_open() ? uint32_t(web_until_ms - millis()) / 1000 : 0;
+}
+
 static void finish(bool success) {
     stop_ntp();
     active = false;
     idle_since_ms = millis();
+    failures = success ? 0 : min(failures + 1, 3u);
+    next_sync_ms = power_policy::next_sync_ms(failures, tm_is_synced(), wm_has_saved());
     status = success ? NetworkSyncStatus::success : NetworkSyncStatus::failed;
     if (web_window_open()) {
         log_i("POWER_SYNC result=%s wifi=ON web_window=1", success ? "success" : "failed");
         return;
     }
     wm_power_off();
-    log_i("POWER_SYNC result=%s wifi=OFF next_in_hours=24", success ? "success" : "failed");
+    log_i("POWER_SYNC result=%s wifi=OFF next_in_minutes=%u", success ? "success" : "failed", unsigned(next_sync_ms / 60000));
 }
 
 static void begin(bool setup, bool boot = false) {
@@ -59,7 +67,8 @@ static void begin(bool setup, bool boot = false) {
     status = setup ? NetworkSyncStatus::setup : NetworkSyncStatus::connecting;
     if (setup) wm_disconnect();
     else if (boot) wm_init();
-    else wm_retry();
+    // Keep a live connection, so a sync does not cut off the settings page.
+    else if (wm_state() != WM_STATE_CONNECTED || !wm_connected()) wm_retry();
     log_i("POWER_SYNC start setup=%d boot=%d", setup, boot);
 }
 
@@ -90,7 +99,7 @@ void network_sync_tick() {
             web_until_ms = 0;
             wm_power_off();
         }
-        if (power_policy::elapsed(millis(), idle_since_ms, power_policy::sync_interval_ms))
+        if (power_policy::elapsed(millis(), idle_since_ms, next_sync_ms))
             begin(false);
         else return;
     }
