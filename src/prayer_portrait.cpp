@@ -26,6 +26,8 @@
 #include "power_policy.h"
 #include "network_sync.h"
 #include "web_page.h"
+#include "ota_screen.h"
+#include "update_policy.h"
 
 LV_FONT_DECLARE(font_arabic_22_bold);
 LV_FONT_DECLARE(font_arabic_28);
@@ -587,6 +589,38 @@ static void create_ui() {
     button(microphone_screen, "العودة للإعدادات", 30, 420, 260, show_network);
 }
 
+static void set_screen(bool on) {
+    lvgl_port_lock(-1);
+    if (on && getCpuFrequencyMhz() != power_policy::active_cpu_mhz) {
+        const bool changed = setCpuFrequencyMhz(power_policy::active_cpu_mhz);
+        log_i("POWER_CPU mhz=%u changed=%d", unsigned(getCpuFrequencyMhz()), changed);
+    }
+    screen_on = on;
+    lvgl_port_set_idle(!on);
+    if (board->getBacklight()) board->getBacklight()->setBrightness(on ? brightness : 0);
+    lvgl_port_unlock();
+}
+
+// An update result stays on the screen until it is touched or 30 seconds pass.
+static uint32_t notice_started_ms;
+static bool notice_open;
+
+static void show_notice(bool ok, const char *title, const String &detail) {
+    lvgl_port_lock(-1);
+    ota_screen_result(ok, title, detail.c_str());
+    lvgl_port_unlock();
+    notice_started_ms = millis();
+    notice_open = true;
+}
+
+static void notice_tick() {
+    if (!notice_open) return;
+    lvgl_port_lock(-1);
+    if (millis() - notice_started_ms >= 30000) ota_screen_hide();
+    notice_open = ota_screen_visible();
+    lvgl_port_unlock();
+}
+
 static void manage_display() {
     static uint32_t last_check;
     uint32_t now = millis();
@@ -615,17 +649,9 @@ static void manage_display() {
     // Initial setup remains available for three minutes, but an unavailable
     // network must not keep the backlight on indefinitely.
     bool want_on = (!synced && now - startup_ms < power_policy::setup_timeout_ms) || prayer_window || prayer_audio_playing() ||
-        always_on || now - startup_ms < 60000 || touch_active || sound_active;
+        always_on || notice_open || now - startup_ms < 60000 || touch_active || sound_active;
     if (want_on == screen_on) return;
-    lvgl_port_lock(-1);
-    if (want_on && getCpuFrequencyMhz() != power_policy::active_cpu_mhz) {
-        const bool changed = setCpuFrequencyMhz(power_policy::active_cpu_mhz);
-        log_i("POWER_CPU mhz=%u changed=%d", unsigned(getCpuFrequencyMhz()), changed);
-    }
-    screen_on = want_on;
-    lvgl_port_set_idle(!want_on);
-    if (board->getBacklight()) board->getBacklight()->setBrightness(want_on ? brightness : 0);
-    lvgl_port_unlock();
+    set_screen(want_on);
     log_i("SCREEN_STATE on=%d prayer_window=%d sound=%d touch=%d", want_on, prayer_window, sound_active, touch_active);
 }
 
@@ -782,9 +808,30 @@ static String ota_asset_url(const String &json, const char *name) {
     return json.substring(from, json.indexOf('"', from));
 }
 
-static String ota_update_now() {
+static void ota_progress(int step, int percent) {
+    lvgl_port_lock(-1);
+    ota_screen_progress(step, percent);
+    lvgl_port_unlock();
+}
+
+// Why an update must not start now, or an empty text.
+static String ota_blocked() {
     if (!wm_connected()) return "الشبكة غير متصلة";
-    if (prayer_audio_playing()) return "الأذان يعمل الآن، حاول بعد قليل";
+    if (prayer_audio_playing()) return "الصوت يعمل، حاول بعد قليل";
+    if (!tm_is_synced()) return "";
+    struct tm now;
+    tm_get_local(&now);
+    uint16_t times[P_COUNT];
+    prayer_day_times(c_cities[city].table, now.tm_mon + 1, now.tm_mday, times);
+    apply_offsets(times);
+    const int prayer = update_policy::prayer_too_close(times, tm_seconds_of_day(&now));
+    return prayer < 0 ? String("") : String("اقترب أذان ") + names[prayer] + "، حدّث الجهاز بعد الصلاة";
+}
+
+static String ota_update_now(bool &installed) {
+    installed = false;
+    const String blocked = ota_blocked();
+    if (!blocked.isEmpty()) return blocked;
 
     int status = 0;
     const String json = ota_get(OTA_RELEASE_API, &status);
@@ -834,8 +881,10 @@ static String ota_update_now() {
     uint8_t buf[1024];
     int remaining = size;
     bool ok = true;
-    uint32_t last_data = millis();
-    while (remaining > 0 && ok) {
+    int shown_percent = 0;
+    const uint32_t download_started = millis();
+    uint32_t last_data = download_started;
+    while (remaining > 0 && ok && millis() - download_started < update_policy::download_limit_ms) {
         const int avail = stream->available();
         if (avail <= 0) {
             if (!http.connected() || millis() - last_data > 15000) break;
@@ -847,7 +896,10 @@ static String ota_update_now() {
         mbedtls_sha256_update(&ctx, buf, n);
         if (Update.write(buf, n) != size_t(n)) ok = false;
         remaining -= n;
+        const int percent = int(int64_t(size - remaining) * 100 / size);
+        if (percent != shown_percent) ota_progress(1, shown_percent = percent);
     }
+    if (ok && remaining == 0) ota_progress(2, 100);
 
     uint8_t digest[32];
     mbedtls_sha256_finish(&ctx, digest);
@@ -863,7 +915,50 @@ static String ota_update_now() {
     }
     if (!Update.end(true)) return "فشل حفظ التحديث";
     log_i("OTA installed tag=%s", tag.c_str());
-    return "تم التحديث إلى " + tag + "، جارٍ إعادة التشغيل";
+    installed = true;
+    return "تم التحديث إلى " + tag;
+}
+
+static bool ota_requested;
+static String ota_message; // Why the last update did not install; shown on the web page.
+
+static void ota_run() {
+    ota_requested = false;
+    log_i("OTA_START");
+    ota_progress(1, 0);
+    set_screen(true);
+    prefs.putBool("ota_try", true);
+    bool installed;
+    const String result = ota_update_now(installed);
+    if (installed) {
+        delay(1500);
+        ota_progress(3, 100);
+        delay(5000);
+        ESP.restart();
+    }
+    prefs.remove("ota_try");
+    last_touch_ms = millis();
+    ota_message = result;
+    log_w("OTA_NOT_INSTALLED %s", result.c_str());
+    // Technical codes in brackets go to the web page, not to the screen.
+    const int codes = result.indexOf(" (");
+    show_notice(false, "لم يكتمل التحديث", (codes < 0 ? result : result.substring(0, codes)) +
+        "\nالساعة تعمل بالإصدار السابق " FW_VERSION);
+}
+
+// Tell the person how the update ended once the device is back.
+static void ota_report_after_restart() {
+    const String seen = prefs.getString("fw_seen", "");
+    const bool interrupted = prefs.getBool("ota_try", false);
+    if (!seen.isEmpty() && seen != FW_VERSION) {
+        show_notice(true, "تم التحديث بنجاح", "تعمل الساعة بالإصدار " FW_VERSION);
+        // Keep the web page reachable, so that the phone can show the result too.
+        network_web_request();
+    } else if (interrupted) {
+        show_notice(false, "لم يكتمل التحديث", "توقف الجهاز أثناء التحديث\nالساعة تعمل بالإصدار السابق " FW_VERSION);
+    }
+    if (seen != FW_VERSION) prefs.putString("fw_seen", FW_VERSION);
+    if (interrupted) prefs.remove("ota_try");
 }
 
 static String update_text() {
@@ -971,7 +1066,7 @@ static void web_handle_state() {
     number("before", before_minutes);
     number("after", after_minutes);
     number("rot", rotation);
-    p += ",\"ver\":" + json_text(FW_VERSION) + ",\"latest\":" + json_text(latest_tag);
+    p += ",\"ver\":" + json_text(FW_VERSION) + ",\"latest\":" + json_text(latest_tag) + ",\"ota\":" + json_text(ota_message);
     p += ",\"ip\":" + json_text(WiFi.localIP().toString()) + ",\"cities\":[";
     for (int i = 0; i < PRAYER_CITY_COUNT; ++i) p += (i ? "," : "") + json_text(c_cities[i].nameAr);
     p += "],\"files\":[";
@@ -1128,13 +1223,11 @@ static void web_handle_action() {
         if (!ota_refresh_latest()) { web_result(false, "تعذر الاتصال بـ GitHub"); return; }
         web_json("{\"ok\":true,\"latest\":" + json_text(latest_tag) + "}");
     } else if (cmd == "install") {
-        const String result = ota_update_now();
-        const bool installed = result.startsWith("تم التحديث");
-        web_result(installed || result.startsWith("البرنامج محدّث"), result);
-        if (installed) {
-            delay(1000);
-            ESP.restart();
-        }
+        // Answer first: the update keeps this loop busy until it ends.
+        const String blocked = ota_blocked();
+        ota_message = "";
+        ota_requested = blocked.isEmpty();
+        web_result(ota_requested, blocked);
     } else web_server.send(400, "text/plain", "Unknown command");
 }
 
@@ -1238,6 +1331,7 @@ void setup() {
     pinMode(0, INPUT_PULLUP);
     tm_init();
     network_sync_init();
+    ota_report_after_restart();
     ui_ready = true;
     log_i("PRAYER_READY portrait=320x480 touch=%d audio=%d", touch_ready, audio);
 }
@@ -1257,6 +1351,11 @@ void loop() {
     }
     network_sync_tick();
     web_tick();
+    if (ota_requested) {
+        delay(300);
+        ota_run();
+    }
+    notice_tick();
     static bool time_reported;
     if (!time_reported && tm_is_synced()) {
         time_reported = true;

@@ -43,7 +43,9 @@ nav button[aria-current=page]{color:#F0D27A;border-top-color:#F0D27A;font-weight
 table{width:100%;border-collapse:collapse;font-size:14px;text-align:center}td,th{padding:7px 1px;border-bottom:1px solid #26345F}th{color:#F0D27A;font-size:13px}
 tr.now td{background:#F0D27A;color:#0B1026;font-weight:bold}a{color:#F0D27A}
 @media print{body{background:#fff;color:#000;padding:0}header,nav,#bar,#msg,.np{display:none!important}.card{background:#fff}th,h2{color:#000}td,th{border-color:#999;padding:3px}tr.now td{background:#fff;color:#000}}
+#upg{position:fixed;inset:0;background:#0B1026;z-index:8;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:24px}#upg p{margin:8px 0;max-width:420px}#upg .warn{background:#F0D27A;color:#0B1026;border-radius:10px;padding:12px 20px;font-size:20px;font-weight:bold}#upg button{margin-top:20px;min-width:160px}
 </style></head><body>
+<div id="upg" role="alert" hidden><h1 id="uT"></h1><p class="warn" id="uW">لا تفصل التيار الكهربائي</p><p id="uD"></p><button id="uC" hidden>إغلاق</button></div>
 <div id="msg" role="status" aria-live="polite" hidden></div>
 <header><h1>ساعة الصلاة</h1><button class="link go" id="cityBtn"></button></header>
 <main>
@@ -75,7 +77,7 @@ tr.now td{background:#F0D27A;color:#0B1026;font-weight:bold}a{color:#F0D27A}
  <h2><label for="city">المدينة</label></h2><select id="city" class="w"></select>
  <h2>تعديل المواقيت بالدقائق</h2><div class="card" id="offBox"></div><p class="mu">يسري التعديل على كل المدن.</p>
  <h2>تحديث البرنامج</h2><div class="card"><div class="row"><span>الإصدار الحالي</span><b id="ver" dir="ltr"></b></div><div class="row"><span id="upd" class="mu">لم يُفحص بعد</span><button id="check">تحقق</button></div>
- <div class="row" id="instRow" hidden><span class="mu">يتوقف الجهاز نحو دقيقتين</span><button class="pri" id="install">ثبّت</button></div></div>
+ <div class="row" id="instRow" hidden><span class="mu">قد يستغرق عدة دقائق</span><button class="pri" id="install">ثبّت</button></div></div>
  <h2>معلومات</h2><div class="card"><div class="row"><span>عنوان الجهاز</span><span id="ip" dir="ltr"></span></div><div class="row"><span>المبرمج</span><span dir="ltr">Ahmed Alqassabi</span></div><div class="row"><span>الهاتف</span><a href="tel:+96899848382" dir="ltr">99848382</a></div><div class="row"><span>البريد</span><a href="mailto:ahmed4050@gmail.com" dir="ltr">ahmed4050@gmail.com</a></div></div>
 </section>
 <section id="month">
@@ -143,8 +145,17 @@ $('extend').onclick=e=>run(e.target,async()=>{await act('extend');S.left=600+Mat
 document.querySelectorAll('[data-play]').forEach(b=>b.onclick=()=>run(b,async()=>{const r=await act('play',{file:D[b.dataset.play]});say(r.msg,!r.ok)}));
 $('stop').onclick=e=>run(e.target,async()=>{await act('stop');say('توقف الصوت')});
 $('check').onclick=e=>run(e.target,async()=>{$('upd').textContent='جارٍ الفحص…';const r=await act('check',{},40000);if(!r.ok){$('upd').textContent='تعذر الفحص';return say(r.msg,1)}S.latest=r.latest;upd()});
-$('install').onclick=e=>{if(!confirm('سيُستبدل البرنامج الحالي بالإصدار '+S.latest+' المنشور على GitHub، ثم يُعاد تشغيل الجهاز. لا تفصل الكهرباء. متابعة؟'))return;
- run(e.target,async()=>{$('upd').textContent='جارٍ التثبيت، لا تغلق الصفحة…';const r=await act('install',{},300000);$('upd').textContent=r.msg;say(r.msg,!r.ok)})};
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function panel(t,d,done){$('uT').textContent=t;$('uD').textContent=d;$('uW').hidden=$('uC').hidden=true;$(done?'uC':'uW').hidden=false;$('upg').hidden=false}
+$('uC').onclick=()=>{$('upg').hidden=true;load()};
+$('install').onclick=e=>{if(dirty())return say('احفظ التغييرات أو تراجع عنها أولًا',1);
+ if(!confirm('تحديث البرنامج إلى '+S.latest+'\n\n• لا تفصل التيار الكهربائي أثناء التحديث.\n• قد يتأخر التحديث عدة دقائق، وهذا أمر طبيعي.\n• ستعيد الشاشة تشغيل نفسها تلقائيًا.\n\nهل تريد المتابعة؟'))return;
+ run(e.target,async()=>{const old=S.ver,r=await act('install');if(!r.ok)return say(r.msg,1);
+  panel('يجري تحديث البرنامج','قد يتأخر التحديث عدة دقائق، وهذا أمر طبيعي. تابع التقدم على شاشة الساعة، وستعيد تشغيل نفسها تلقائيًا.');
+  for(const end=Date.now()+780000;Date.now()<end;){await wait(5000);let n;try{n=await api('/api/state',null,5000)}catch(x){continue}
+   if(n.ver!==old)return panel('تم التحديث بنجاح','تعمل الساعة بالإصدار '+n.ver,1);
+   if(n.ota)return panel('لم يكتمل التحديث',n.ota+'. الساعة تعمل بالإصدار '+n.ver,1)}
+  panel('تحقق من شاشة الساعة','لم تصل الصفحة إلى الساعة بعد التحديث. إذا ظهرت المواقيت على الشاشة فالساعة تعمل.',1)})};
 async function showMonth(m){try{const r=await api('/api/month?m='+m);month=r.m;$('mTitle').textContent=S.cities[S.city]+' – '+M[r.m-1]+' '+r.y;const h=el('tr');h.append(el('th','','اليوم'),...N.map(n=>el('th','',n)));$('mHead').replaceChildren(h);
  $('mBody').replaceChildren(...r.rows.map((t,i)=>{const x=el('tr',i+1===r.today?'now':'');x.append(el('td','',i+1),...t.map(v=>el('td','',short(v))));return x}))}catch(e){say('تعذر تحميل الجدول',1)}}
 $('monthBtn').onclick=()=>{tab('month');showMonth(0)};$('mPrev').onclick=()=>showMonth(month>1?month-1:12);$('mNext').onclick=()=>showMonth(month<12?month+1:1);$('mPrint').onclick=()=>print();$('mBack').onclick=()=>tab('home');
